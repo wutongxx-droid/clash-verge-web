@@ -578,13 +578,14 @@ pub async fn set_profile_match_group(
             .iter_mut()
             .find(|p| p.id == profile_id)
             .ok_or_else(|| anyhow!("profile not found"))?;
-        if p.profile_type == ProfileType::Collection {
+        let ptype = p.profile_type.clone();
+        if ptype == ProfileType::Collection {
             let mut col = p.collection.clone().unwrap_or_default();
             col.default_match_group = target_group.to_string();
             p.collection = Some(col);
             state.paths.save_store(&store)?;
         }
-        (p.profile_type.clone(), is_active)
+        (ptype, is_active)
     };
 
     if ptype != ProfileType::Collection {
