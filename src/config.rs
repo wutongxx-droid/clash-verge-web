@@ -103,7 +103,6 @@ pub struct AppSettings {
     pub web_bind: String,
     pub web_port: u16,
     pub controller_port: u16,
-    #[serde(skip_serializing)]
     pub controller_secret: String,
     pub mixed_port: u16,
     pub socks_port: u16,
@@ -315,11 +314,40 @@ impl Default for ManualNode {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
+pub struct RuleProviderItem {
+    pub id: String,
+    pub name: String,
+    pub enabled: bool,
+    pub behavior: String, // domain | ipcidr | classical
+    pub format: String,   // mrs | yaml | text
+    pub url: String,
+    pub interval: u64,
+    pub desc: String,
+}
+
+impl Default for RuleProviderItem {
+    fn default() -> Self {
+        Self {
+            id: Uuid::new_v4().to_string(),
+            name: String::new(),
+            enabled: true,
+            behavior: "domain".to_string(),
+            format: "mrs".to_string(),
+            url: String::new(),
+            interval: 86400,
+            desc: String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct StoreData {
     pub settings: AppSettings,
     pub active_profile_id: Option<String>,
     pub profiles: Vec<ProfileMeta>,
     pub manual_nodes: Vec<ManualNode>,
+    pub rule_providers: Vec<RuleProviderItem>,
     pub global_enhancements: EnhancementSet,
 }
 
@@ -330,6 +358,7 @@ impl Default for StoreData {
             active_profile_id: None,
             profiles: Vec::new(),
             manual_nodes: Vec::new(),
+            rule_providers: Vec::new(),
             global_enhancements: EnhancementSet::with_defaults(),
         }
     }

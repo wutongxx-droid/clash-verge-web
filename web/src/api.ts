@@ -4,6 +4,9 @@ import type {
   EnhancementSet,
   ManualNode,
   ProfileMeta,
+  RuleProviderItem,
+  RulesDetailResponse,
+  RuleTestResult,
   SessionInfo,
 } from "./types";
 
@@ -173,6 +176,48 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ path, skip_stale_days }),
     }),
+
+  // Rules center & Rule-Providers
+  getRulesDetail: (id: string) =>
+    req<RulesDetailResponse>(`/api/profiles/${id}/rules-detail`),
+  setMatchGroup: (id: string, group: string) =>
+    req<{ ok: boolean; group: string }>(`/api/profiles/${id}/match-group`, {
+      method: "PUT",
+      body: JSON.stringify({ group }),
+    }),
+  applyRuleTemplate: (id: string, template: string) =>
+    req<{ ok: boolean }>(`/api/profiles/${id}/apply-rule-template`, {
+      method: "POST",
+      body: JSON.stringify({ template }),
+    }),
+  testRules: (
+    id: string,
+    payload: { target: string; port?: number; process?: string }
+  ) =>
+    req<RuleTestResult>(`/api/profiles/${id}/rules-test`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  listRuleProviders: () => req<RuleProviderItem[]>("/api/rule-providers"),
+  listRuleProviderPresets: () =>
+    req<RuleProviderItem[]>("/api/rule-providers/presets"),
+  addRuleProviderPreset: (name: string) =>
+    req<RuleProviderItem>("/api/rule-providers/presets", {
+      method: "POST",
+      body: JSON.stringify({ name }),
+    }),
+  createRuleProvider: (item: Partial<RuleProviderItem>) =>
+    req<RuleProviderItem>("/api/rule-providers", {
+      method: "POST",
+      body: JSON.stringify(item),
+    }),
+  updateRuleProvider: (id: string, item: RuleProviderItem) =>
+    req<RuleProviderItem>(`/api/rule-providers/${id}`, {
+      method: "PUT",
+      body: JSON.stringify(item),
+    }),
+  deleteRuleProvider: (id: string) =>
+    req<{ ok: boolean }>(`/api/rule-providers/${id}`, { method: "DELETE" }),
 
   // Same-origin Mihomo REST API
   clash: <T = any>(path: string, init?: RequestInit) =>

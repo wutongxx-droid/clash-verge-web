@@ -1,9 +1,13 @@
 use crate::config::{
     now_ts, CollectionConfig, EnhancementSet, ManualNode, ProfileMeta, ProfileType,
-    SubscriptionExtra,
+    RuleProviderItem, SubscriptionExtra,
 };
 use crate::js_engine::run_script;
 use crate::mihomo::{default_minimal_config, inject_managed_settings, reload_or_restart_core};
+use crate::rules_engine::{
+    extract_proxy_groups, inject_rule_providers, insert_append_smart, is_match_rule,
+    normalize_rule, parse_rule_parts, AnnotatedRule,
+};
 use crate::state::AppState;
 use anyhow::{anyhow, Context, Result};
 use regex::Regex;
@@ -99,9 +103,13 @@ fn apply_list_enhancement(doc: &mut YamlValue, key: &str, yaml_text: &str) -> Re
             .delete
             .iter()
             .filter_map(item_name)
+            .map(|s| if key == "rules" { normalize_rule(&s) } else { s })
             .collect();
         seq.retain(|item| match item_name(item) {
-            Some(n) => !del_keys.contains(&n),
+            Some(n) => {
+                let cmp = if key == "rules" { normalize_rule(&n) } else { n };
+                !del_keys.contains(&cmp)
+            }
             None => true,
         });
     }
@@ -113,7 +121,12 @@ fn apply_list_enhancement(doc: &mut YamlValue, key: &str, yaml_text: &str) -> Re
     }
 
     if !enh.append.is_empty() {
-        seq.extend(enh.append);
+        if key == "rules" {
+            // Smart insertion: keep non-MATCH append rules right BEFORE the final MATCH rule
+            insert_append_smart(&mut seq, enh.append);
+        } else {
+            seq.extend(enh.append);
+        }
     }
 
     map.insert(YamlValue::String(key.to_string()), YamlValue::Sequence(seq));
@@ -440,7 +453,301 @@ pub async fn compose_profile_yaml(state: &AppState, profile_id: &str) -> Result<
     )?;
 
     let final_doc = inject_managed_settings(enhanced, &settings);
+    let mut final_doc = final_doc;
+    let rp_list = state.store.read().await.rule_providers.clone();
+    inject_rule_providers(&mut final_doc, &rp_list);
     Ok((final_doc, node_count))
+}
+
+#[derive(serde::Serialize)]
+pub struct RulesDetailResponse {
+    pub profile_id: String,
+    pub profile_name: String,
+    pub profile_type: ProfileType,
+    pub match_group: Option<String>,
+    pub proxy_groups: Vec<String>,
+    pub rules: Vec<AnnotatedRule>,
+    pub rule_providers: Vec<RuleProviderItem>,
+}
+
+pub async fn get_rules_detail(state: &AppState, profile_id: &str) -> Result<RulesDetailResponse> {
+    let (doc, _) = compose_profile_yaml(state, profile_id).await?;
+    let (meta, global_enh, rp_list) = {
+        let store = state.store.read().await;
+        let meta = store
+            .profiles
+            .iter()
+            .find(|p| p.id == profile_id)
+            .cloned()
+            .ok_or_else(|| anyhow!("profile not found"))?;
+        (
+            meta,
+            store.global_enhancements.clone(),
+            store.rule_providers.clone(),
+        )
+    };
+    let per_enh = state.paths.read_enhancement_set(profile_id);
+
+    let parse_list = |txt: &str| -> (HashSet<String>, HashSet<String>) {
+        let parsed: ListEnhancement = serde_yaml::from_str(txt.trim()).unwrap_or_default();
+        let prep = parsed
+            .prepend
+            .iter()
+            .filter_map(|v| v.as_str().map(normalize_rule))
+            .collect();
+        let app = parsed
+            .append
+            .iter()
+            .filter_map(|v| v.as_str().map(normalize_rule))
+            .collect();
+        (prep, app)
+    };
+
+    let (g_prep, g_app) = if meta.enable_global_enhancements {
+        parse_list(&global_enh.rules)
+    } else {
+        (HashSet::new(), HashSet::new())
+    };
+    let (p_prep, p_app) = parse_list(&per_enh.rules);
+
+    let proxy_groups = extract_proxy_groups(&doc);
+    let mut rules = Vec::new();
+    let mut match_group = None;
+
+    if let Some(seq) = doc
+        .as_mapping()
+        .and_then(|m| m.get(YamlValue::String("rules".to_string())))
+        .and_then(|v| v.as_sequence())
+    {
+        for (idx, v) in seq.iter().enumerate() {
+            let Some(raw) = v.as_str() else { continue };
+            let norm = normalize_rule(raw);
+            let (rt, payload, proxy, no_resolve) = parse_rule_parts(raw);
+            let source = if rt == "MATCH" {
+                match_group = Some(proxy.clone());
+                "match"
+            } else if p_prep.contains(&norm) {
+                "profile_prepend"
+            } else if g_prep.contains(&norm) {
+                "global_prepend"
+            } else if p_app.contains(&norm) {
+                "profile_append"
+            } else if g_app.contains(&norm) {
+                "global_append"
+            } else {
+                "base"
+            };
+            rules.push(AnnotatedRule {
+                index: idx,
+                rule: raw.to_string(),
+                rule_type: rt,
+                payload,
+                proxy,
+                no_resolve,
+                source: source.to_string(),
+            });
+        }
+    }
+
+    Ok(RulesDetailResponse {
+        profile_id: meta.id,
+        profile_name: meta.name,
+        profile_type: meta.profile_type,
+        match_group,
+        proxy_groups,
+        rules,
+        rule_providers: rp_list,
+    })
+}
+
+pub async fn set_profile_match_group(
+    state: &AppState,
+    profile_id: &str,
+    group: &str,
+) -> Result<()> {
+    let target_group = group.trim();
+    if target_group.is_empty() {
+        return Err(anyhow!("策略组名称不能为空"));
+    }
+
+    let (ptype, is_active) = {
+        let mut store = state.store.write().await;
+        let is_active = store.active_profile_id.as_deref() == Some(profile_id);
+        let p = store
+            .profiles
+            .iter_mut()
+            .find(|p| p.id == profile_id)
+            .ok_or_else(|| anyhow!("profile not found"))?;
+        if p.profile_type == ProfileType::Collection {
+            let mut col = p.collection.clone().unwrap_or_default();
+            col.default_match_group = target_group.to_string();
+            p.collection = Some(col);
+            state.paths.save_store(&store)?;
+        }
+        (p.profile_type.clone(), is_active)
+    };
+
+    if ptype != ProfileType::Collection {
+        // For Remote / Local profiles, override final MATCH via profile's rules enhancement append list
+        let mut enh = state.paths.read_enhancement_set(profile_id);
+        let mut parsed: serde_yaml::Mapping = serde_yaml::from_str(enh.rules.trim())
+            .unwrap_or_default();
+        let mut append_seq = parsed
+            .get(YamlValue::String("append".to_string()))
+            .and_then(|v| v.as_sequence().cloned())
+            .unwrap_or_default();
+        append_seq.retain(|v| !v.as_str().map(is_match_rule).unwrap_or(false));
+        append_seq.push(YamlValue::String(format!("MATCH,{}", target_group)));
+        parsed.insert(
+            YamlValue::String("append".to_string()),
+            YamlValue::Sequence(append_seq),
+        );
+        enh.rules = serde_yaml::to_string(&YamlValue::Mapping(parsed))?;
+        state.paths.write_enhancement_set(profile_id, &enh)?;
+    }
+
+    if is_active {
+        activate_profile(state, profile_id).await?;
+    }
+    Ok(())
+}
+
+pub async fn apply_rule_template(
+    state: &AppState,
+    profile_id: &str,
+    template: &str,
+) -> Result<()> {
+    let (doc, _) = compose_profile_yaml(state, profile_id).await?;
+    let groups = extract_proxy_groups(&doc);
+    let default_proxy = if groups.iter().any(|g| g == "手动选择") {
+        "手动选择".to_string()
+    } else {
+        groups
+            .iter()
+            .find(|g| !matches!(g.as_str(), "DIRECT" | "REJECT" | "REJECT-DROP"))
+            .cloned()
+            .unwrap_or_else(|| "DIRECT".to_string())
+    };
+
+    let (prepend_rules, needed_presets) = if template == "minimal" {
+        (
+            vec![
+                "IP-CIDR,127.0.0.0/8,DIRECT,no-resolve".to_string(),
+                "IP-CIDR,192.168.0.0/16,DIRECT,no-resolve".to_string(),
+                "IP-CIDR,10.0.0.0/8,DIRECT,no-resolve".to_string(),
+                "IP-CIDR,172.16.0.0/12,DIRECT,no-resolve".to_string(),
+                "GEOSITE,CN,DIRECT".to_string(),
+                "GEOIP,CN,DIRECT,no-resolve".to_string(),
+            ],
+            Vec::<&str>::new(),
+        )
+    } else if template == "daily_ai" {
+        (
+            vec![
+                "IP-CIDR,127.0.0.0/8,DIRECT,no-resolve".to_string(),
+                "IP-CIDR,192.168.0.0/16,DIRECT,no-resolve".to_string(),
+                "IP-CIDR,10.0.0.0/8,DIRECT,no-resolve".to_string(),
+                "IP-CIDR,172.16.0.0/12,DIRECT,no-resolve".to_string(),
+                "RULE-SET,AdBlock,REJECT".to_string(),
+                format!("RULE-SET,OpenAI,{}", default_proxy),
+                format!("RULE-SET,AI,{}", default_proxy),
+                format!("RULE-SET,YouTube,{}", default_proxy),
+                format!("RULE-SET,GitHub,{}", default_proxy),
+                format!("RULE-SET,Telegram-IP,{},no-resolve", default_proxy),
+                "RULE-SET,CN-Domain,DIRECT".to_string(),
+                "RULE-SET,CN-IP,DIRECT,no-resolve".to_string(),
+            ],
+            vec![
+                "AdBlock",
+                "OpenAI",
+                "AI",
+                "YouTube",
+                "GitHub",
+                "Telegram-IP",
+                "CN-Domain",
+                "CN-IP",
+            ],
+        )
+    } else if let Some(src_id) = template.strip_prefix("inherit:") {
+        let src_raw = state.paths.read_profile_yaml(src_id);
+        let src_doc: YamlValue =
+            serde_yaml::from_str(&src_raw).context("源订阅 YAML 解析失败")?;
+        let mut inherited = Vec::new();
+        if let Some(seq) = src_doc
+            .as_mapping()
+            .and_then(|m| m.get(YamlValue::String("rules".to_string())))
+            .and_then(|v| v.as_sequence())
+        {
+            for v in seq {
+                if let Some(s) = v.as_str() {
+                    let (rt, pl, px, nr) = parse_rule_parts(s);
+                    if rt == "MATCH" {
+                        continue;
+                    }
+                    // Map unknown proxy groups cleanly to current profile's default_proxy
+                    let target = if groups.iter().any(|g| g == &px) {
+                        px
+                    } else {
+                        default_proxy.clone()
+                    };
+                    let rebuilt = if nr {
+                        format!("{},{},{},no-resolve", rt, pl, target)
+                    } else {
+                        format!("{},{},{}", rt, pl, target)
+                    };
+                    inherited.push(rebuilt);
+                }
+            }
+        }
+        if inherited.is_empty() {
+            return Err(anyhow!("所选源订阅不包含可继承的规则"));
+        }
+        (inherited, Vec::new())
+    } else {
+        return Err(anyhow!("未知规则模板: {}", template));
+    };
+
+    // Ensure referenced presets exist in global rule_providers
+    if !needed_presets.is_empty() {
+        let builtins = crate::rules_engine::builtin_rule_provider_presets();
+        let mut store = state.store.write().await;
+        for name in needed_presets {
+            if !store.rule_providers.iter().any(|rp| rp.name == name) {
+                if let Some(preset) = builtins.iter().find(|b| b.name == name) {
+                    store.rule_providers.push(preset.clone());
+                }
+            }
+        }
+        state.paths.save_store(&store)?;
+    }
+
+    let mut enh = state.paths.read_enhancement_set(profile_id);
+    let mut parsed: serde_yaml::Mapping =
+        serde_yaml::from_str(enh.rules.trim()).unwrap_or_default();
+    parsed.insert(
+        YamlValue::String("prepend".to_string()),
+        YamlValue::Sequence(prepend_rules.into_iter().map(YamlValue::String).collect()),
+    );
+    if !parsed.contains_key(YamlValue::String("append".to_string())) {
+        parsed.insert(
+            YamlValue::String("append".to_string()),
+            YamlValue::Sequence(Vec::new()),
+        );
+    }
+    if !parsed.contains_key(YamlValue::String("delete".to_string())) {
+        parsed.insert(
+            YamlValue::String("delete".to_string()),
+            YamlValue::Sequence(Vec::new()),
+        );
+    }
+    enh.rules = serde_yaml::to_string(&YamlValue::Mapping(parsed))?;
+    state.paths.write_enhancement_set(profile_id, &enh)?;
+
+    let is_active = state.store.read().await.active_profile_id.as_deref() == Some(profile_id);
+    if is_active {
+        activate_profile(state, profile_id).await?;
+    }
+    Ok(())
 }
 
 pub async fn activate_profile(state: &AppState, profile_id: &str) -> Result<usize> {

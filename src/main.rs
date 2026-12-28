@@ -6,6 +6,7 @@ mod mihomo;
 mod profiles;
 mod proxy_api;
 mod routes;
+mod rules_engine;
 mod state;
 
 use crate::auth::load_or_init_auth;

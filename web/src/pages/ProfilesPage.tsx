@@ -13,6 +13,7 @@ import {
   Layers,
   Globe,
   FileCode2,
+  GitBranch,
 } from "lucide-react";
 import {
   api,
@@ -66,9 +67,10 @@ const DEFAULT_COLLECTION: CollectionConfig = {
   default_match_group: "手动选择",
 };
 
-export const ProfilesPage: React.FC<{ onCoreChanged: () => void }> = ({
-  onCoreChanged,
-}) => {
+export const ProfilesPage: React.FC<{
+  onCoreChanged: () => void;
+  onOpenRules?: (profileId: string) => void;
+}> = ({ onCoreChanged, onOpenRules }) => {
   const [tab, setTab] = useState<"profiles" | "nodes">("profiles");
   const [profiles, setProfiles] = useState<ProfileMeta[]>([]);
   const [activeId, setActiveId] = useState<string | null>(null);
@@ -525,6 +527,15 @@ export const ProfilesPage: React.FC<{ onCoreChanged: () => void }> = ({
                       {isActive ? "已激活" : "切换启用"}
                     </button>
                     <div className="flex items-center gap-1">
+                      {onOpenRules && (
+                        <button
+                          onClick={() => onOpenRules(p.id)}
+                          className="rounded-lg p-1.5 text-slate-500 hover:bg-indigo-50 hover:text-indigo-600 dark:hover:bg-indigo-950/40"
+                          title="可视化编辑规则"
+                        >
+                          <GitBranch className="h-3.5 w-3.5" />
+                        </button>
+                      )}
                       <button
                         onClick={() => openEnhancements(p.id, p.name)}
                         className="rounded-lg p-1.5 text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800"

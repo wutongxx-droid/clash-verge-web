@@ -5,15 +5,17 @@ use crate::auth::{
 use crate::backup::{export_full_backup, import_clash_verge_dir, import_clash_verge_zip, import_full_backup};
 use crate::config::{
     AppSettings, CollectionConfig, EnhancementSet, ManualNode, ProfileMeta, ProfileType,
+    RuleProviderItem,
 };
 use crate::mihomo::{
     check_latest_mihomo_release, core_status, rollback_mihomo_binary, start_core, stop_core,
     update_mihomo_binary,
 };
 use crate::profiles::{
-    activate_profile, compose_profile_yaml, count_proxies, parse_manual_node_fields,
-    reapply_active_profile, refresh_profile,
+    activate_profile, apply_rule_template, compose_profile_yaml, count_proxies, get_rules_detail,
+    parse_manual_node_fields, reapply_active_profile, refresh_profile, set_profile_match_group,
 };
+use crate::rules_engine::{builtin_rule_provider_presets, simulate_rules};
 use crate::proxy_api::{proxy_http, proxy_ws};
 use crate::state::AppState;
 use axum::{
@@ -72,9 +74,29 @@ pub fn build_router(state: AppState) -> Router {
             "/profiles/:id/enhancements",
             get(get_profile_enhancements).put(put_profile_enhancements),
         )
+        .route("/profiles/:id/rules-detail", get(get_profile_rules_detail))
+        .route("/profiles/:id/match-group", put(put_profile_match_group))
+        .route(
+            "/profiles/:id/apply-rule-template",
+            post(post_apply_rule_template),
+        )
+        .route("/profiles/:id/rules-test", post(post_test_profile_rules))
         .route(
             "/enhancements/global",
             get(get_global_enhancements).put(put_global_enhancements),
+        )
+        // Rule providers (global library)
+        .route(
+            "/rule-providers",
+            get(list_rule_providers).post(create_rule_provider),
+        )
+        .route(
+            "/rule-providers/presets",
+            get(list_rule_provider_presets).post(add_rule_provider_preset),
+        )
+        .route(
+            "/rule-providers/:id",
+            put(update_rule_provider).delete(delete_rule_provider),
         )
         // Manual nodes
         .route("/manual-nodes", get(list_manual_nodes).post(create_manual_node))
@@ -329,8 +351,17 @@ async fn post_core_rollback(State(state): State<AppState>) -> Response {
 
 // --- Settings ---
 
+fn settings_public_json(s: &AppSettings) -> serde_json::Value {
+    let mut v = serde_json::to_value(s).unwrap_or_default();
+    if let Some(m) = v.as_object_mut() {
+        m.remove("controller_secret");
+    }
+    v
+}
+
 async fn get_settings(State(state): State<AppState>) -> impl IntoResponse {
-    Json(state.store.read().await.settings.clone())
+    let s = state.store.read().await.settings.clone();
+    Json(settings_public_json(&s))
 }
 
 async fn put_settings(
@@ -354,7 +385,8 @@ async fn put_settings(
             return err_resp(StatusCode::BAD_REQUEST, format!("配置校验/应用失败: {}", e));
         }
     }
-    Json(state.store.read().await.settings.clone()).into_response()
+    let s = state.store.read().await.settings.clone();
+    Json(settings_public_json(&s)).into_response()
 }
 
 // --- Profiles ---
@@ -644,6 +676,181 @@ async fn put_global_enhancements(
         let _ = state.paths.save_store(&store);
         return err_resp(StatusCode::BAD_REQUEST, format!("全局覆写校验失败，已回滚: {}", e));
     }
+    Json(serde_json::json!({ "ok": true })).into_response()
+}
+
+// --- Rules detail / MATCH / Templates / Simulator ---
+
+async fn get_profile_rules_detail(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    match get_rules_detail(&state, &id).await {
+        Ok(detail) => Json(detail).into_response(),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+#[derive(Deserialize)]
+struct MatchGroupReq {
+    group: String,
+}
+
+async fn put_profile_match_group(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<MatchGroupReq>,
+) -> Response {
+    match set_profile_match_group(&state, &id, &req.group).await {
+        Ok(_) => Json(serde_json::json!({ "ok": true, "group": req.group })).into_response(),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+#[derive(Deserialize)]
+struct ApplyTemplateReq {
+    template: String,
+}
+
+async fn post_apply_rule_template(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<ApplyTemplateReq>,
+) -> Response {
+    match apply_rule_template(&state, &id, &req.template).await {
+        Ok(_) => Json(serde_json::json!({ "ok": true })).into_response(),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+#[derive(Deserialize)]
+struct RuleTestReq {
+    target: String,
+    port: Option<u16>,
+    process: Option<String>,
+}
+
+async fn post_test_profile_rules(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<RuleTestReq>,
+) -> Response {
+    match get_rules_detail(&state, &id).await {
+        Ok(detail) => {
+            let res = simulate_rules(
+                &detail.rules,
+                &req.target,
+                req.port,
+                req.process.as_deref(),
+                &state.paths.mihomo_home(),
+            );
+            Json(res).into_response()
+        }
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+// --- Rule Providers (global library) ---
+
+async fn list_rule_providers(State(state): State<AppState>) -> impl IntoResponse {
+    Json(state.store.read().await.rule_providers.clone())
+}
+
+async fn list_rule_provider_presets() -> impl IntoResponse {
+    Json(builtin_rule_provider_presets())
+}
+
+#[derive(Deserialize)]
+struct AddPresetReq {
+    name: String,
+}
+
+async fn add_rule_provider_preset(
+    State(state): State<AppState>,
+    Json(req): Json<AddPresetReq>,
+) -> Response {
+    let presets = builtin_rule_provider_presets();
+    let Some(preset) = presets.into_iter().find(|p| p.name == req.name) else {
+        return err_resp(StatusCode::NOT_FOUND, "preset not found");
+    };
+    let created = {
+        let mut store = state.store.write().await;
+        if let Some(existing) = store.rule_providers.iter().find(|p| p.name == preset.name) {
+            return Json(existing.clone()).into_response();
+        }
+        store.rule_providers.push(preset.clone());
+        if let Err(e) = state.paths.save_store(&store) {
+            return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e);
+        }
+        preset
+    };
+    let _ = reapply_active_profile(&state).await;
+    Json(created).into_response()
+}
+
+async fn create_rule_provider(
+    State(state): State<AppState>,
+    Json(mut item): Json<RuleProviderItem>,
+) -> Response {
+    item.name = item.name.trim().to_string();
+    item.url = item.url.trim().to_string();
+    if item.name.is_empty() || item.url.is_empty() {
+        return err_resp(StatusCode::BAD_REQUEST, "名称和 URL 不能为空");
+    }
+    item.id = Uuid::new_v4().to_string();
+    {
+        let mut store = state.store.write().await;
+        if store.rule_providers.iter().any(|p| p.name == item.name) {
+            return err_resp(StatusCode::BAD_REQUEST, "同名规则集已存在");
+        }
+        store.rule_providers.push(item.clone());
+        if let Err(e) = state.paths.save_store(&store) {
+            return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e);
+        }
+    }
+    let _ = reapply_active_profile(&state).await;
+    Json(item).into_response()
+}
+
+async fn update_rule_provider(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(incoming): Json<RuleProviderItem>,
+) -> Response {
+    let updated = {
+        let mut store = state.store.write().await;
+        let Some(rp) = store.rule_providers.iter_mut().find(|p| p.id == id) else {
+            return err_resp(StatusCode::NOT_FOUND, "rule provider not found");
+        };
+        rp.name = incoming.name.trim().to_string();
+        rp.enabled = incoming.enabled;
+        rp.behavior = incoming.behavior;
+        rp.format = incoming.format;
+        rp.url = incoming.url.trim().to_string();
+        rp.interval = incoming.interval.max(300);
+        rp.desc = incoming.desc;
+        let cloned = rp.clone();
+        if let Err(e) = state.paths.save_store(&store) {
+            return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e);
+        }
+        cloned
+    };
+    let _ = reapply_active_profile(&state).await;
+    Json(updated).into_response()
+}
+
+async fn delete_rule_provider(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    {
+        let mut store = state.store.write().await;
+        store.rule_providers.retain(|p| p.id != id);
+        if let Err(e) = state.paths.save_store(&store) {
+            return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e);
+        }
+    }
+    let _ = reapply_active_profile(&state).await;
     Json(serde_json::json!({ "ok": true })).into_response()
 }
 

@@ -198,3 +198,49 @@ export interface ClashRuleProvider {
   ruleCount: number;
   updatedAt?: string;
 }
+
+export interface RuleProviderItem {
+  id: string;
+  name: string;
+  enabled: boolean;
+  behavior: "domain" | "ipcidr" | "classical" | string;
+  format: "mrs" | "yaml" | "text" | string;
+  url: string;
+  interval: number;
+  desc: string;
+}
+
+export interface AnnotatedRule {
+  index: number;
+  rule: string;
+  rule_type: string;
+  payload: string;
+  proxy: string;
+  no_resolve: boolean;
+  source:
+    | "global_prepend"
+    | "profile_prepend"
+    | "base"
+    | "profile_append"
+    | "global_append"
+    | "match"
+    | string;
+}
+
+export interface RulesDetailResponse {
+  profile_id: string;
+  profile_name: string;
+  profile_type: "remote" | "local" | "collection";
+  match_group: string | null;
+  proxy_groups: string[];
+  rules: AnnotatedRule[];
+  rule_providers: RuleProviderItem[];
+}
+
+export interface RuleTestResult {
+  matched: boolean;
+  rule: AnnotatedRule | null;
+  final_proxy: string | null;
+  confidence: "exact" | "best_effort" | "none" | string;
+  notes: string[];
+}
