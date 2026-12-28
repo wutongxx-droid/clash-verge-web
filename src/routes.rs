@@ -1204,7 +1204,15 @@ async fn get_logs_history(
     let records = if source == "process" {
         read_process_log_tail(&state.paths.mihomo_home().join("mihomo-process.log"), 2000)
     } else {
-        state.telemetry.read().await.logs.iter().cloned().collect()
+        let t = state.telemetry.read().await;
+        let mut combined: Vec<crate::telemetry::LogRecord> = t
+            .logs
+            .iter()
+            .chain(t.debug_logs.iter())
+            .cloned()
+            .collect();
+        combined.sort_by_key(|r| r.id);
+        combined
     };
 
     let mut counts = serde_json::json!({
@@ -1249,7 +1257,9 @@ async fn delete_logs_clear(
         let p = state.paths.mihomo_home().join("mihomo-process.log");
         let _ = std::fs::write(p, b"");
     } else {
-        state.telemetry.write().await.logs.clear();
+        let mut t = state.telemetry.write().await;
+        t.logs.clear();
+        t.debug_logs.clear();
     }
     Json(serde_json::json!({ "ok": true }))
 }

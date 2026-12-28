@@ -11,6 +11,7 @@ use tokio_tungstenite::{connect_async, tungstenite::client::IntoClientRequest, t
 const MAX_SEC_SAMPLES: usize = 900; // 15 min @ 1s
 const MAX_MIN_SAMPLES: usize = 1440; // 24 h @ 1m
 const MAX_MIHOMO_LOGS: usize = 2000;
+const MAX_DEBUG_LOGS: usize = 500;
 const MAX_DAYS: usize = 30;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -67,6 +68,7 @@ pub struct TelemetryStore {
     pub top_nodes: Vec<RankItem>,
     pub top_rules: Vec<RankItem>,
     pub logs: VecDeque<LogRecord>,
+    pub debug_logs: VecDeque<LogRecord>,
     pub next_log_id: u64,
     pub ws_connected: bool,
 }
@@ -157,14 +159,22 @@ fn record_traffic(store: &mut TelemetryStore, up: u64, down: u64) {
 fn push_log(store: &mut TelemetryStore, level: String, payload: String) {
     store.next_log_id += 1;
     let id = store.next_log_id;
-    store.logs.push_back(LogRecord {
+    let rec = LogRecord {
         id,
         ts: now_ts(),
-        level,
+        level: level.clone(),
         payload,
-    });
-    while store.logs.len() > MAX_MIHOMO_LOGS {
-        store.logs.pop_front();
+    };
+    if level == "debug" {
+        store.debug_logs.push_back(rec);
+        while store.debug_logs.len() > MAX_DEBUG_LOGS {
+            store.debug_logs.pop_front();
+        }
+    } else {
+        store.logs.push_back(rec);
+        while store.logs.len() > MAX_MIHOMO_LOGS {
+            store.logs.pop_front();
+        }
     }
 }
 
@@ -328,6 +338,37 @@ pub fn spawn_collectors(state: AppState) {
                                 if !payload.is_empty() {
                                     let mut t = st_l.telemetry.write().await;
                                     push_log(&mut t, level, payload);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        }
+    });
+
+    // 3b. Memory collector WS (dedicated endpoint in Mihomo)
+    let st_m = state.clone();
+    tokio::spawn(async move {
+        loop {
+            let (port, secret) = {
+                let s = st_m.store.read().await;
+                (s.settings.controller_port, s.settings.controller_secret.clone())
+            };
+            let url = format!(
+                "ws://127.0.0.1:{}/memory?token={}",
+                port,
+                urlencoding::encode(&secret)
+            );
+            if let Ok(req) = url.into_client_request() {
+                if let Ok((ws, _)) = connect_async(req).await {
+                    let (_, mut rx) = ws.split();
+                    while let Some(Ok(msg)) = rx.next().await {
+                        if let Message::Text(txt) = msg {
+                            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&txt) {
+                                if let Some(inuse) = v["inuse"].as_u64() {
+                                    st_m.telemetry.write().await.memory_inuse = inuse;
                                 }
                             }
                         }
