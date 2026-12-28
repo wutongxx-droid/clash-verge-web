@@ -105,7 +105,7 @@ export const ProfilesPage: React.FC<{ onCoreChanged: () => void }> = ({
 
   const [importOpen, setImportOpen] = useState(false);
   const [importPath, setImportPath] = useState(
-    "/home/xiesibo/backup-proxy-20261228_115337"
+    "/home/xiesibo/.local/share/io.github.clash-verge-rev.clash-verge-rev"
   );
   const [skipStaleDays, setSkipStaleDays] = useState(60);
 
