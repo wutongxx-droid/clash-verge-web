@@ -1,0 +1,227 @@
+import type {
+  AppSettings,
+  CoreStatus,
+  EnhancementSet,
+  ManualNode,
+  ProfileMeta,
+  SessionInfo,
+} from "./types";
+
+async function req<T>(url: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(url, {
+    credentials: "same-origin",
+    ...init,
+    headers: {
+      ...(init?.body && !(init.body instanceof FormData)
+        ? { "Content-Type": "application/json" }
+        : {}),
+      ...(init?.headers || {}),
+    },
+  });
+  if (res.status === 401 && !url.includes("/api/auth/")) {
+    window.dispatchEvent(new CustomEvent("cvw:unauthorized"));
+  }
+  const text = await res.text();
+  let json: any = null;
+  try {
+    json = text ? JSON.parse(text) : null;
+  } catch {
+    json = null;
+  }
+  if (!res.ok) {
+    throw new Error(json?.error || text || `HTTP ${res.status}`);
+  }
+  return json as T;
+}
+
+export const api = {
+  // Auth
+  authStatus: () =>
+    req<{ authenticated: boolean; username: string | null }>("/api/auth/status"),
+  login: (username: string, password: string) =>
+    req<{ ok: boolean; username: string }>("/api/auth/login", {
+      method: "POST",
+      body: JSON.stringify({ username, password }),
+    }),
+  logout: () => req<{ ok: boolean }>("/api/auth/logout", { method: "POST" }),
+  changePassword: (payload: {
+    current_password: string;
+    new_username?: string;
+    new_password: string;
+  }) =>
+    req<{ ok: boolean; username: string }>("/api/auth/password", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  listSessions: () =>
+    req<{ username: string; sessions: SessionInfo[] }>("/api/auth/sessions"),
+  revokeSession: (id: string) =>
+    req<{ ok: boolean }>(`/api/auth/sessions/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    }),
+
+  // Core
+  coreStatus: () => req<CoreStatus>("/api/core/status"),
+  coreStart: () => req<CoreStatus>("/api/core/start", { method: "POST" }),
+  coreStop: () => req<CoreStatus>("/api/core/stop", { method: "POST" }),
+  coreRestart: () => req<CoreStatus>("/api/core/restart", { method: "POST" }),
+  coreCheckUpdate: () =>
+    req<{
+      latest_tag: string;
+      published_at?: string;
+      asset_name?: string;
+      download_url?: string;
+      html_url?: string;
+    }>("/api/core/check-update"),
+  coreUpdate: (download_url: string) =>
+    req<CoreStatus>("/api/core/update", {
+      method: "POST",
+      body: JSON.stringify({ download_url }),
+    }),
+  coreRollback: () => req<CoreStatus>("/api/core/rollback", { method: "POST" }),
+
+  // Settings
+  getSettings: () => req<AppSettings>("/api/settings"),
+  saveSettings: (s: AppSettings) =>
+    req<AppSettings>("/api/settings", {
+      method: "PUT",
+      body: JSON.stringify(s),
+    }),
+
+  // Profiles
+  listProfiles: () =>
+    req<{ active_profile_id: string | null; profiles: ProfileMeta[] }>(
+      "/api/profiles"
+    ),
+  getProfile: (id: string) =>
+    req<{ meta: ProfileMeta; content: string }>(`/api/profiles/${id}`),
+  createProfile: (payload: Record<string, any>) =>
+    req<ProfileMeta>("/api/profiles", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  updateProfile: (id: string, payload: Record<string, any>) =>
+    req<ProfileMeta>(`/api/profiles/${id}`, {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    }),
+  deleteProfile: (id: string) =>
+    req<{ ok: boolean }>(`/api/profiles/${id}`, { method: "DELETE" }),
+  activateProfile: (id: string) =>
+    req<{ ok: boolean; node_count: number }>(`/api/profiles/${id}/activate`, {
+      method: "POST",
+    }),
+  refreshProfile: (id: string) =>
+    req<ProfileMeta>(`/api/profiles/${id}/refresh`, { method: "POST" }),
+  previewProfile: (id: string) =>
+    req<{ node_count: number; yaml: string }>(`/api/profiles/${id}/preview`),
+  getProfileEnhancements: (id: string) =>
+    req<EnhancementSet>(`/api/profiles/${id}/enhancements`),
+  saveProfileEnhancements: (id: string, set: EnhancementSet) =>
+    req<{ ok: boolean }>(`/api/profiles/${id}/enhancements`, {
+      method: "PUT",
+      body: JSON.stringify(set),
+    }),
+  getGlobalEnhancements: () => req<EnhancementSet>("/api/enhancements/global"),
+  saveGlobalEnhancements: (set: EnhancementSet) =>
+    req<{ ok: boolean }>("/api/enhancements/global", {
+      method: "PUT",
+      body: JSON.stringify(set),
+    }),
+
+  // Manual nodes
+  listManualNodes: () => req<ManualNode[]>("/api/manual-nodes"),
+  createManualNode: (raw_yaml: string, enabled = true) =>
+    req<ManualNode[]>("/api/manual-nodes", {
+      method: "POST",
+      body: JSON.stringify({ raw_yaml, enabled }),
+    }),
+  updateManualNode: (id: string, raw_yaml: string, enabled: boolean) =>
+    req<ManualNode>(`/api/manual-nodes/${id}`, {
+      method: "PUT",
+      body: JSON.stringify({ raw_yaml, enabled }),
+    }),
+  deleteManualNode: (id: string) =>
+    req<{ ok: boolean }>(`/api/manual-nodes/${id}`, { method: "DELETE" }),
+
+  // Backup & Import
+  importFullBackup: (file: File) => {
+    const fd = new FormData();
+    fd.append("file", file);
+    return req<{ ok: boolean; profiles: number; manual_nodes: number }>(
+      "/api/backup/import",
+      { method: "POST", body: fd }
+    );
+  },
+  importClashVergeZip: (file: File) => {
+    const fd = new FormData();
+    fd.append("file", file);
+    return req<{
+      ok: boolean;
+      imported_profiles: number;
+      imported_manual_nodes: number;
+      skipped: string[];
+    }>("/api/import/clash-verge-zip", { method: "POST", body: fd });
+  },
+  importClashVergeDir: (path: string, skip_stale_days?: number) =>
+    req<{
+      ok: boolean;
+      imported_profiles: number;
+      imported_manual_nodes: number;
+      skipped: string[];
+    }>("/api/import/clash-verge-dir", {
+      method: "POST",
+      body: JSON.stringify({ path, skip_stale_days }),
+    }),
+
+  // Same-origin Mihomo REST API
+  clash: <T = any>(path: string, init?: RequestInit) =>
+    req<T>(`/api/clash/${path.replace(/^\//, "")}`, init),
+};
+
+export function clashWsUrl(path: string): string {
+  const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+  return `${proto}//${window.location.host}/api/clash-ws/${path.replace(/^\//, "")}`;
+}
+
+export function formatBytes(bytes: number): string {
+  if (!bytes || bytes <= 0) return "0 B";
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  let idx = 0;
+  let val = bytes;
+  while (val >= 1024 && idx < units.length - 1) {
+    val /= 1024;
+    idx++;
+  }
+  return `${val.toFixed(val >= 100 || idx === 0 ? 0 : 1)} ${units[idx]}`;
+}
+
+export function formatTime(ts?: number | null): string {
+  if (!ts) return "—";
+  const d = new Date(ts > 1e12 ? ts : ts * 1000);
+  return d.toLocaleString("zh-CN", {
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+}
+
+export function formatExpire(ts?: number | null): string {
+  if (!ts || ts <= 0) return "长期有效";
+  const d = new Date(ts * 1000);
+  return d.toLocaleDateString("zh-CN");
+}
+
+export function formatRelativeCountdown(
+  updatedAt?: number | null,
+  intervalMinutes?: number
+): string {
+  if (!intervalMinutes || intervalMinutes <= 0) return "未开启";
+  if (!updatedAt) return "待首次更新";
+  const next = updatedAt + intervalMinutes * 60;
+  const diff = next - Math.floor(Date.now() / 1000);
+  if (diff <= 0) return "即将更新";
+  if (diff < 3600) return `${Math.ceil(diff / 60)} 分钟后`;
+  return `${(diff / 3600).toFixed(1)} 小时后`;
+}

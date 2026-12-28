@@ -1,0 +1,837 @@
+use crate::auth::{
+    clear_session_cookie, create_session, extract_session_token, hash_password, hash_token,
+    make_session_cookie, require_auth, verify_password,
+};
+use crate::backup::{export_full_backup, import_clash_verge_dir, import_clash_verge_zip, import_full_backup};
+use crate::config::{
+    AppSettings, CollectionConfig, EnhancementSet, ManualNode, ProfileMeta, ProfileType,
+};
+use crate::mihomo::{
+    check_latest_mihomo_release, core_status, rollback_mihomo_binary, start_core, stop_core,
+    update_mihomo_binary,
+};
+use crate::profiles::{
+    activate_profile, compose_profile_yaml, count_proxies, parse_manual_node_fields,
+    reapply_active_profile, refresh_profile,
+};
+use crate::proxy_api::{proxy_http, proxy_ws};
+use crate::state::AppState;
+use axum::{
+    extract::{Multipart, Path, State},
+    http::{header, HeaderMap, StatusCode, Uri},
+    middleware,
+    response::{IntoResponse, Response},
+    routing::{any, delete, get, post, put},
+    Json, Router,
+};
+use rust_embed::RustEmbed;
+use serde::Deserialize;
+use serde_yaml::Value as YamlValue;
+use std::path::PathBuf;
+use tower_http::compression::CompressionLayer;
+use uuid::Uuid;
+
+#[derive(RustEmbed)]
+#[folder = "web/dist"]
+struct StaticAssets;
+
+fn err_resp(status: StatusCode, msg: impl ToString) -> Response {
+    (status, Json(serde_json::json!({ "error": msg.to_string() }))).into_response()
+}
+
+pub fn build_router(state: AppState) -> Router {
+    let api = Router::new()
+        .route("/health", get(health))
+        // Auth
+        .route("/auth/status", get(auth_status))
+        .route("/auth/login", post(auth_login))
+        .route("/auth/logout", post(auth_logout))
+        .route("/auth/password", post(auth_change_password))
+        .route("/auth/sessions", get(auth_list_sessions))
+        .route("/auth/sessions/:id", delete(auth_revoke_session))
+        // Core
+        .route("/core/status", get(get_core_status))
+        .route("/core/start", post(post_core_start))
+        .route("/core/stop", post(post_core_stop))
+        .route("/core/restart", post(post_core_restart))
+        .route("/core/check-update", get(get_core_check_update))
+        .route("/core/update", post(post_core_update))
+        .route("/core/rollback", post(post_core_rollback))
+        // Settings
+        .route("/settings", get(get_settings).put(put_settings))
+        // Profiles
+        .route("/profiles", get(list_profiles).post(create_profile))
+        .route(
+            "/profiles/:id",
+            get(get_profile).put(update_profile).delete(delete_profile),
+        )
+        .route("/profiles/:id/activate", post(post_activate_profile))
+        .route("/profiles/:id/refresh", post(post_refresh_profile))
+        .route("/profiles/:id/preview", get(get_profile_preview))
+        .route(
+            "/profiles/:id/enhancements",
+            get(get_profile_enhancements).put(put_profile_enhancements),
+        )
+        .route(
+            "/enhancements/global",
+            get(get_global_enhancements).put(put_global_enhancements),
+        )
+        // Manual nodes
+        .route("/manual-nodes", get(list_manual_nodes).post(create_manual_node))
+        .route(
+            "/manual-nodes/:id",
+            put(update_manual_node).delete(delete_manual_node),
+        )
+        // Backup & Import
+        .route("/backup/export", get(get_backup_export))
+        .route("/backup/import", post(post_backup_import))
+        .route("/import/clash-verge-zip", post(post_import_cv_zip))
+        .route("/import/clash-verge-dir", post(post_import_cv_dir))
+        // Same-origin Mihomo controller proxy (REST + WebSocket)
+        .route("/clash-ws/*path", get(proxy_ws))
+        .route("/clash/*path", any(proxy_http))
+        .route_layer(middleware::from_fn_with_state(state.clone(), require_auth));
+
+    Router::new()
+        .nest("/api", api)
+        .fallback(serve_spa)
+        .layer(CompressionLayer::new())
+        .with_state(state)
+}
+
+async fn serve_spa(uri: Uri) -> Response {
+    let path = uri.path().trim_start_matches('/');
+    let target = if path.is_empty() { "index.html" } else { path };
+
+    if let Some(file) = StaticAssets::get(target) {
+        let mime = mime_guess::from_path(target).first_or_octet_stream();
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, mime.as_ref())
+            .body(axum::body::Body::from(file.data))
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+    }
+
+    // SPA fallback to index.html for client-side routes
+    if !path.starts_with("api/") {
+        if let Some(index) = StaticAssets::get("index.html") {
+            return Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+                .header(header::CACHE_CONTROL, "no-cache")
+                .body(axum::body::Body::from(index.data))
+                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+        }
+    }
+
+    (StatusCode::NOT_FOUND, "not found").into_response()
+}
+
+async fn health() -> impl IntoResponse {
+    Json(serde_json::json!({ "ok": true, "app": "clash-verge-web" }))
+}
+
+// --- Auth ---
+
+async fn auth_status(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    let username = state.auth.read().await.username.clone();
+    let authenticated = if let Some(tok) = extract_session_token(&headers) {
+        crate::auth::validate_token(&state, &tok).await.is_some()
+    } else {
+        false
+    };
+    Json(serde_json::json!({
+        "authenticated": authenticated,
+        "username": if authenticated { Some(username) } else { None },
+    }))
+}
+
+#[derive(Deserialize)]
+struct LoginReq {
+    username: String,
+    password: String,
+}
+
+async fn auth_login(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<LoginReq>,
+) -> Response {
+    let (ok, uname) = {
+        let auth = state.auth.read().await;
+        (
+            req.username == auth.username && verify_password(&req.password, &auth.password_hash),
+            auth.username.clone(),
+        )
+    };
+    if !ok {
+        return err_resp(StatusCode::UNAUTHORIZED, "用户名或密码错误");
+    }
+    let ua = headers
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("unknown")
+        .to_string();
+    let ip = headers
+        .get("x-forwarded-for")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("lan")
+        .to_string();
+    match create_session(&state, ua, ip).await {
+        Ok((tok, _)) => Response::builder()
+            .status(StatusCode::OK)
+            .header(header::SET_COOKIE, make_session_cookie(&tok))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(axum::body::Body::from(
+                serde_json::json!({ "ok": true, "username": uname }).to_string(),
+            ))
+            .unwrap(),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn auth_logout(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Some(tok) = extract_session_token(&headers) {
+        let th = hash_token(&tok);
+        let mut auth = state.auth.write().await;
+        auth.sessions.retain(|s| s.token_hash != th);
+        let _ = state.paths.save_auth(&auth);
+    }
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::SET_COOKIE, clear_session_cookie())
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(axum::body::Body::from(r#"{"ok":true}"#))
+        .unwrap()
+}
+
+#[derive(Deserialize)]
+struct ChangePasswordReq {
+    current_password: String,
+    new_username: Option<String>,
+    new_password: String,
+}
+
+async fn auth_change_password(
+    State(state): State<AppState>,
+    Json(req): Json<ChangePasswordReq>,
+) -> Response {
+    if req.new_password.len() < 6 {
+        return err_resp(StatusCode::BAD_REQUEST, "新密码至少 6 位");
+    }
+    let mut auth = state.auth.write().await;
+    if !verify_password(&req.current_password, &auth.password_hash) {
+        return err_resp(StatusCode::UNAUTHORIZED, "当前密码不正确");
+    }
+    if let Some(nu) = req.new_username.filter(|s| !s.trim().is_empty()) {
+        auth.username = nu.trim().to_string();
+    }
+    match hash_password(&req.new_password) {
+        Ok(h) => auth.password_hash = h,
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+    if let Err(e) = state.paths.save_auth(&auth) {
+        return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e);
+    }
+    Json(serde_json::json!({ "ok": true, "username": auth.username })).into_response()
+}
+
+async fn auth_list_sessions(
+    State(state): State<AppState>,
+    axum::extract::Extension(current_sid): axum::extract::Extension<String>,
+) -> impl IntoResponse {
+    let auth = state.auth.read().await;
+    let list: Vec<_> = auth
+        .sessions
+        .iter()
+        .map(|s| {
+            serde_json::json!({
+                "id": s.id,
+                "created_at": s.created_at,
+                "expires_at": s.expires_at,
+                "last_seen_at": s.last_seen_at,
+                "user_agent": s.user_agent,
+                "remote_ip": s.remote_ip,
+                "current": s.id == current_sid,
+            })
+        })
+        .collect();
+    Json(serde_json::json!({ "username": auth.username, "sessions": list }))
+}
+
+async fn auth_revoke_session(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    let mut auth = state.auth.write().await;
+    auth.sessions.retain(|s| s.id != id);
+    if let Err(e) = state.paths.save_auth(&auth) {
+        return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e);
+    }
+    Json(serde_json::json!({ "ok": true })).into_response()
+}
+
+// --- Core ---
+
+async fn get_core_status(State(state): State<AppState>) -> impl IntoResponse {
+    Json(core_status(&state).await)
+}
+
+async fn post_core_start(State(state): State<AppState>) -> Response {
+    match start_core(&state).await {
+        Ok(st) => Json(st).into_response(),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn post_core_stop(State(state): State<AppState>) -> Response {
+    match stop_core(&state).await {
+        Ok(_) => Json(core_status(&state).await).into_response(),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn post_core_restart(State(state): State<AppState>) -> Response {
+    match reapply_active_profile(&state).await {
+        Ok(_) => Json(core_status(&state).await).into_response(),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn get_core_check_update(State(state): State<AppState>) -> Response {
+    match check_latest_mihomo_release(&state).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => err_resp(StatusCode::BAD_GATEWAY, e),
+    }
+}
+
+#[derive(Deserialize)]
+struct CoreUpdateReq {
+    download_url: String,
+}
+
+async fn post_core_update(
+    State(state): State<AppState>,
+    Json(req): Json<CoreUpdateReq>,
+) -> Response {
+    match update_mihomo_binary(&state, &req.download_url).await {
+        Ok(st) => Json(st).into_response(),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn post_core_rollback(State(state): State<AppState>) -> Response {
+    match rollback_mihomo_binary(&state).await {
+        Ok(st) => Json(st).into_response(),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+// --- Settings ---
+
+async fn get_settings(State(state): State<AppState>) -> impl IntoResponse {
+    Json(state.store.read().await.settings.clone())
+}
+
+async fn put_settings(
+    State(state): State<AppState>,
+    Json(mut incoming): Json<AppSettings>,
+) -> Response {
+    let needs_reapply = {
+        let mut store = state.store.write().await;
+        // Keep internal secret & web bind/port stable unless intentionally changed via config
+        incoming.controller_secret = store.settings.controller_secret.clone();
+        incoming.web_bind = store.settings.web_bind.clone();
+        incoming.web_port = store.settings.web_port;
+        store.settings = incoming;
+        if let Err(e) = state.paths.save_store(&store) {
+            return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e);
+        }
+        true
+    };
+    if needs_reapply {
+        if let Err(e) = reapply_active_profile(&state).await {
+            return err_resp(StatusCode::BAD_REQUEST, format!("配置校验/应用失败: {}", e));
+        }
+    }
+    Json(state.store.read().await.settings.clone()).into_response()
+}
+
+// --- Profiles ---
+
+async fn list_profiles(State(state): State<AppState>) -> impl IntoResponse {
+    let store = state.store.read().await;
+    let active_id = store.active_profile_id.clone();
+    Json(serde_json::json!({
+        "active_profile_id": active_id,
+        "profiles": store.profiles,
+    }))
+}
+
+#[derive(Deserialize)]
+struct CreateProfileReq {
+    name: String,
+    #[serde(rename = "type")]
+    profile_type: ProfileType,
+    url: Option<String>,
+    home: Option<String>,
+    desc: Option<String>,
+    user_agent: Option<String>,
+    update_interval_minutes: Option<u64>,
+    allow_auto_update: Option<bool>,
+    self_proxy: Option<bool>,
+    custom_proxy: Option<String>,
+    content: Option<String>,
+    collection: Option<CollectionConfig>,
+    enable_global_enhancements: Option<bool>,
+    activate: Option<bool>,
+}
+
+async fn create_profile(
+    State(state): State<AppState>,
+    Json(req): Json<CreateProfileReq>,
+) -> Response {
+    let id = Uuid::new_v4().to_string();
+    let mut meta = ProfileMeta {
+        id: id.clone(),
+        name: req.name.trim().to_string(),
+        profile_type: req.profile_type.clone(),
+        url: req.url.filter(|s| !s.trim().is_empty()),
+        home: req.home.filter(|s| !s.trim().is_empty()),
+        desc: req.desc.unwrap_or_default(),
+        user_agent: req
+            .user_agent
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "clash-verge/v2.6.0".to_string()),
+        update_interval_minutes: req.update_interval_minutes.unwrap_or(1440),
+        allow_auto_update: req.allow_auto_update.unwrap_or(true),
+        self_proxy: req.self_proxy.unwrap_or(false),
+        custom_proxy: req.custom_proxy.filter(|s| !s.trim().is_empty()),
+        collection: if req.profile_type == ProfileType::Collection {
+            Some(req.collection.unwrap_or_default())
+        } else {
+            None
+        },
+        enable_global_enhancements: req.enable_global_enhancements.unwrap_or(true),
+        ..Default::default()
+    };
+
+    if meta.name.is_empty() {
+        return err_resp(StatusCode::BAD_REQUEST, "名称不能为空");
+    }
+
+    if let Some(content) = req.content {
+        if let Ok(doc) = serde_yaml::from_str::<YamlValue>(&content) {
+            meta.node_count = count_proxies(&doc);
+        }
+        if let Err(e) = state.paths.write_profile_yaml(&id, &content) {
+            return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e);
+        }
+    }
+
+    if let Err(e) = state
+        .paths
+        .write_enhancement_set(&id, &EnhancementSet::with_defaults())
+    {
+        return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e);
+    }
+
+    {
+        let mut store = state.store.write().await;
+        store.profiles.push(meta.clone());
+        if let Err(e) = state.paths.save_store(&store) {
+            return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e);
+        }
+    }
+
+    // For remote profiles, immediately attempt initial download
+    if meta.profile_type == ProfileType::Remote && meta.url.is_some() {
+        if let Ok(updated) = refresh_profile(&state, &id).await {
+            meta = updated;
+        }
+    } else if meta.profile_type == ProfileType::Collection {
+        if let Ok(updated) = refresh_profile(&state, &id).await {
+            meta = updated;
+        }
+    }
+
+    if req.activate.unwrap_or(false) {
+        let _ = activate_profile(&state, &id).await;
+    }
+
+    Json(meta).into_response()
+}
+
+async fn get_profile(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    let store = state.store.read().await;
+    let Some(meta) = store.profiles.iter().find(|p| p.id == id).cloned() else {
+        return err_resp(StatusCode::NOT_FOUND, "profile not found");
+    };
+    let content = state.paths.read_profile_yaml(&id);
+    Json(serde_json::json!({ "meta": meta, "content": content })).into_response()
+}
+
+#[derive(Deserialize)]
+struct UpdateProfileReq {
+    name: Option<String>,
+    url: Option<String>,
+    home: Option<String>,
+    desc: Option<String>,
+    user_agent: Option<String>,
+    update_interval_minutes: Option<u64>,
+    allow_auto_update: Option<bool>,
+    self_proxy: Option<bool>,
+    custom_proxy: Option<String>,
+    content: Option<String>,
+    collection: Option<CollectionConfig>,
+    enable_global_enhancements: Option<bool>,
+}
+
+async fn update_profile(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<UpdateProfileReq>,
+) -> Response {
+    let (updated, is_active) = {
+        let mut store = state.store.write().await;
+        let is_active = store.active_profile_id.as_deref() == Some(id.as_str());
+        let Some(p) = store.profiles.iter_mut().find(|p| p.id == id) else {
+            return err_resp(StatusCode::NOT_FOUND, "profile not found");
+        };
+        if let Some(v) = req.name {
+            p.name = v;
+        }
+        if let Some(v) = req.url {
+            p.url = if v.trim().is_empty() { None } else { Some(v) };
+        }
+        if let Some(v) = req.home {
+            p.home = if v.trim().is_empty() { None } else { Some(v) };
+        }
+        if let Some(v) = req.desc {
+            p.desc = v;
+        }
+        if let Some(v) = req.user_agent {
+            p.user_agent = v;
+        }
+        if let Some(v) = req.update_interval_minutes {
+            p.update_interval_minutes = v;
+        }
+        if let Some(v) = req.allow_auto_update {
+            p.allow_auto_update = v;
+        }
+        if let Some(v) = req.self_proxy {
+            p.self_proxy = v;
+        }
+        if let Some(v) = req.custom_proxy {
+            p.custom_proxy = if v.trim().is_empty() { None } else { Some(v) };
+        }
+        if let Some(v) = req.collection {
+            p.collection = Some(v);
+        }
+        if let Some(v) = req.enable_global_enhancements {
+            p.enable_global_enhancements = v;
+        }
+        if let Some(content) = req.content {
+            if let Ok(doc) = serde_yaml::from_str::<YamlValue>(&content) {
+                p.node_count = count_proxies(&doc);
+            }
+            if let Err(e) = state.paths.write_profile_yaml(&id, &content) {
+                return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e);
+            }
+        }
+        let cloned = p.clone();
+        if let Err(e) = state.paths.save_store(&store) {
+            return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e);
+        }
+        (cloned, is_active)
+    };
+
+    if is_active {
+        if let Err(e) = activate_profile(&state, &id).await {
+            return err_resp(StatusCode::BAD_REQUEST, format!("应用失败: {}", e));
+        }
+    }
+    Json(updated).into_response()
+}
+
+async fn delete_profile(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    let mut store = state.store.write().await;
+    if store.active_profile_id.as_deref() == Some(id.as_str()) {
+        return err_resp(StatusCode::BAD_REQUEST, "不能删除当前激活的配置，请先切换到其他配置");
+    }
+    store.profiles.retain(|p| p.id != id);
+    state.paths.delete_profile_files(&id);
+    if let Err(e) = state.paths.save_store(&store) {
+        return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e);
+    }
+    Json(serde_json::json!({ "ok": true })).into_response()
+}
+
+async fn post_activate_profile(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    match activate_profile(&state, &id).await {
+        Ok(node_count) => Json(serde_json::json!({ "ok": true, "node_count": node_count })).into_response(),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+async fn post_refresh_profile(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    match refresh_profile(&state, &id).await {
+        Ok(meta) => Json(meta).into_response(),
+        Err(e) => err_resp(StatusCode::BAD_GATEWAY, e),
+    }
+}
+
+async fn get_profile_preview(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    match compose_profile_yaml(&state, &id).await {
+        Ok((doc, node_count)) => {
+            let yaml = serde_yaml::to_string(&doc).unwrap_or_default();
+            Json(serde_json::json!({ "node_count": node_count, "yaml": yaml })).into_response()
+        }
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+async fn get_profile_enhancements(State(state): State<AppState>, Path(id): Path<String>) -> impl IntoResponse {
+    Json(state.paths.read_enhancement_set(&id))
+}
+
+async fn put_profile_enhancements(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(set): Json<EnhancementSet>,
+) -> Response {
+    let prev = state.paths.read_enhancement_set(&id);
+    if let Err(e) = state.paths.write_enhancement_set(&id, &set) {
+        return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e);
+    }
+    let is_active = state.store.read().await.active_profile_id.as_deref() == Some(id.as_str());
+    if is_active {
+        if let Err(e) = activate_profile(&state, &id).await {
+            let _ = state.paths.write_enhancement_set(&id, &prev);
+            return err_resp(StatusCode::BAD_REQUEST, format!("覆写校验失败，已回滚: {}", e));
+        }
+    }
+    Json(serde_json::json!({ "ok": true })).into_response()
+}
+
+async fn get_global_enhancements(State(state): State<AppState>) -> impl IntoResponse {
+    Json(state.store.read().await.global_enhancements.clone())
+}
+
+async fn put_global_enhancements(
+    State(state): State<AppState>,
+    Json(set): Json<EnhancementSet>,
+) -> Response {
+    let prev = {
+        let mut store = state.store.write().await;
+        let prev = store.global_enhancements.clone();
+        store.global_enhancements = set;
+        if let Err(e) = state.paths.save_store(&store) {
+            return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e);
+        }
+        prev
+    };
+    if let Err(e) = reapply_active_profile(&state).await {
+        let mut store = state.store.write().await;
+        store.global_enhancements = prev;
+        let _ = state.paths.save_store(&store);
+        return err_resp(StatusCode::BAD_REQUEST, format!("全局覆写校验失败，已回滚: {}", e));
+    }
+    Json(serde_json::json!({ "ok": true })).into_response()
+}
+
+// --- Manual Nodes ---
+
+async fn list_manual_nodes(State(state): State<AppState>) -> impl IntoResponse {
+    Json(state.store.read().await.manual_nodes.clone())
+}
+
+#[derive(Deserialize)]
+struct ManualNodeReq {
+    raw_yaml: String,
+    enabled: Option<bool>,
+}
+
+async fn create_manual_node(
+    State(state): State<AppState>,
+    Json(req): Json<ManualNodeReq>,
+) -> Response {
+    // Support pasting multiple nodes as YAML list ("proxies:" or "- name: ...")
+    let parsed_val: YamlValue = match serde_yaml::from_str(&req.raw_yaml) {
+        Ok(v) => v,
+        Err(e) => return err_resp(StatusCode::BAD_REQUEST, format!("YAML 解析失败: {}", e)),
+    };
+
+    let items: Vec<YamlValue> = if let Some(seq) = parsed_val.as_sequence() {
+        seq.clone()
+    } else if let Some(seq) = parsed_val
+        .as_mapping()
+        .and_then(|m| m.get(YamlValue::String("proxies".to_string())))
+        .and_then(|v| v.as_sequence())
+    {
+        seq.clone()
+    } else {
+        vec![parsed_val]
+    };
+
+    let mut created = Vec::new();
+    let mut store = state.store.write().await;
+    for item in items {
+        let raw = match serde_yaml::to_string(&item) {
+            Ok(s) => s,
+            Err(_) => continue,
+        };
+        let Ok((name, protocol, server, port, _)) = parse_manual_node_fields(&raw) else {
+            continue;
+        };
+        let node = ManualNode {
+            id: Uuid::new_v4().to_string(),
+            name,
+            enabled: req.enabled.unwrap_or(true),
+            protocol,
+            server,
+            port,
+            raw_yaml: raw,
+        };
+        created.push(node.clone());
+        store.manual_nodes.push(node);
+    }
+    if created.is_empty() {
+        return err_resp(StatusCode::BAD_REQUEST, "未识别到有效的节点配置（需要包含 name/type/server/port）");
+    }
+    if let Err(e) = state.paths.save_store(&store) {
+        return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e);
+    }
+    drop(store);
+
+    // Reapply if active profile is a collection using manual nodes
+    let should_reapply = {
+        let store = state.store.read().await;
+        store
+            .active_profile_id
+            .as_ref()
+            .and_then(|aid| store.profiles.iter().find(|p| p.id == *aid))
+            .map(|p| {
+                p.profile_type == ProfileType::Collection
+                    && p.collection
+                        .as_ref()
+                        .map(|c| c.include_manual_nodes)
+                        .unwrap_or(false)
+            })
+            .unwrap_or(false)
+    };
+    if should_reapply {
+        let _ = reapply_active_profile(&state).await;
+    }
+
+    Json(created).into_response()
+}
+
+async fn update_manual_node(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<ManualNodeReq>,
+) -> Response {
+    let (name, protocol, server, port, _) = match parse_manual_node_fields(&req.raw_yaml) {
+        Ok(t) => t,
+        Err(e) => return err_resp(StatusCode::BAD_REQUEST, e),
+    };
+    let updated = {
+        let mut store = state.store.write().await;
+        let Some(n) = store.manual_nodes.iter_mut().find(|n| n.id == id) else {
+            return err_resp(StatusCode::NOT_FOUND, "node not found");
+        };
+        n.name = name;
+        n.protocol = protocol;
+        n.server = server;
+        n.port = port;
+        n.raw_yaml = req.raw_yaml;
+        if let Some(en) = req.enabled {
+            n.enabled = en;
+        }
+        let cloned = n.clone();
+        if let Err(e) = state.paths.save_store(&store) {
+            return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e);
+        }
+        cloned
+    };
+    let _ = reapply_active_profile(&state).await;
+    Json(updated).into_response()
+}
+
+async fn delete_manual_node(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    {
+        let mut store = state.store.write().await;
+        store.manual_nodes.retain(|n| n.id != id);
+        if let Err(e) = state.paths.save_store(&store) {
+            return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e);
+        }
+    }
+    let _ = reapply_active_profile(&state).await;
+    Json(serde_json::json!({ "ok": true })).into_response()
+}
+
+// --- Backup & Import ---
+
+async fn get_backup_export(State(state): State<AppState>) -> Response {
+    let store = state.store.read().await;
+    match export_full_backup(&store, &state.paths) {
+        Ok(bytes) => Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "application/zip")
+            .header(
+                header::CONTENT_DISPOSITION,
+                format!(
+                    "attachment; filename=\"clash-verge-web-backup-{}.zip\"",
+                    chrono::Local::now().format("%Y%m%d-%H%M%S")
+                ),
+            )
+            .body(axum::body::Body::from(bytes))
+            .unwrap(),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn post_backup_import(State(state): State<AppState>, mut mp: Multipart) -> Response {
+    while let Ok(Some(field)) = mp.next_field().await {
+        if let Ok(bytes) = field.bytes().await {
+            match import_full_backup(&state, &bytes).await {
+                Ok(v) => {
+                    let _ = reapply_active_profile(&state).await;
+                    return Json(v).into_response();
+                }
+                Err(e) => return err_resp(StatusCode::BAD_REQUEST, e),
+            }
+        }
+    }
+    err_resp(StatusCode::BAD_REQUEST, "请上传备份 zip 文件")
+}
+
+async fn post_import_cv_zip(State(state): State<AppState>, mut mp: Multipart) -> Response {
+    while let Ok(Some(field)) = mp.next_field().await {
+        if let Ok(bytes) = field.bytes().await {
+            match import_clash_verge_zip(&state, &bytes).await {
+                Ok(v) => return Json(v).into_response(),
+                Err(e) => return err_resp(StatusCode::BAD_REQUEST, e),
+            }
+        }
+    }
+    err_resp(StatusCode::BAD_REQUEST, "请上传 Clash Verge Rev 备份 zip 文件")
+}
+
+#[derive(Deserialize)]
+struct ImportDirReq {
+    path: String,
+    skip_stale_days: Option<i64>,
+}
+
+async fn post_import_cv_dir(
+    State(state): State<AppState>,
+    Json(req): Json<ImportDirReq>,
+) -> Response {
+    let path = PathBuf::from(req.path.trim());
+    match import_clash_verge_dir(&state, &path, req.skip_stale_days).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
+    }
+}

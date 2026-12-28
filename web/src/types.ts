@@ -1,0 +1,200 @@
+export type PageId =
+  | "overview"
+  | "proxies"
+  | "profiles"
+  | "connections"
+  | "rules"
+  | "logs"
+  | "settings";
+
+export interface CoreStatus {
+  running: boolean;
+  pid: number | null;
+  started_at: number | null;
+  version: string | null;
+  binary_path: string;
+  binary_exists: boolean;
+  has_rollback: boolean;
+  last_error: string | null;
+  controller_port: number;
+  mixed_port: number;
+}
+
+export interface TunSettings {
+  enable: boolean;
+  stack: string;
+  device: string;
+  auto_route: boolean;
+  strict_route: boolean;
+  auto_detect_interface: boolean;
+  dns_hijack: string[];
+  mtu: number;
+}
+
+export interface DnsSettings {
+  override_enabled: boolean;
+  enable: boolean;
+  ipv6: boolean;
+  enhanced_mode: string;
+  fake_ip_range: string;
+  respect_rules: boolean;
+  use_hosts: boolean;
+  default_nameserver: string[];
+  nameserver: string[];
+  proxy_server_nameserver: string[];
+  fake_ip_filter: string[];
+}
+
+export interface AppSettings {
+  web_bind: string;
+  web_port: number;
+  controller_port: number;
+  mixed_port: number;
+  socks_port: number;
+  socks_enabled: boolean;
+  http_port: number;
+  http_enabled: boolean;
+  redir_port: number;
+  redir_enabled: boolean;
+  tproxy_port: number;
+  tproxy_enabled: boolean;
+  allow_lan: boolean;
+  bind_address: string;
+  mode: string;
+  log_level: string;
+  ipv6: boolean;
+  unified_delay: boolean;
+  tcp_concurrent: boolean;
+  store_selected: boolean;
+  geodata_mode: boolean;
+  tun: TunSettings;
+  dns: DnsSettings;
+  theme: "light" | "dark" | "system";
+  language: "zh" | "en";
+  mihomo_bin: string;
+}
+
+export interface SubscriptionExtra {
+  upload: number;
+  download: number;
+  total: number;
+  expire: number;
+}
+
+export interface CollectionConfig {
+  sources: string[];
+  include_manual_nodes: boolean;
+  add_prefix: boolean;
+  filter_regex: string;
+  exclude_regex: string;
+  test_url: string;
+  test_interval: number;
+  default_match_group: string;
+}
+
+export interface ProfileMeta {
+  id: string;
+  name: string;
+  type: "remote" | "local" | "collection";
+  url?: string | null;
+  home?: string | null;
+  desc: string;
+  user_agent: string;
+  update_interval_minutes: number;
+  allow_auto_update: boolean;
+  self_proxy: boolean;
+  custom_proxy?: string | null;
+  updated_at?: number | null;
+  last_error?: string | null;
+  node_count: number;
+  extra?: SubscriptionExtra | null;
+  selected: Record<string, string>;
+  collection?: CollectionConfig | null;
+  enable_global_enhancements: boolean;
+}
+
+export interface EnhancementSet {
+  merge: string;
+  script: string;
+  rules: string;
+  proxies: string;
+  groups: string;
+}
+
+export interface ManualNode {
+  id: string;
+  name: string;
+  enabled: boolean;
+  protocol: string;
+  server: string;
+  port: number;
+  raw_yaml: string;
+}
+
+export interface SessionInfo {
+  id: string;
+  created_at: number;
+  expires_at: number;
+  last_seen_at: number;
+  user_agent: string;
+  remote_ip: string;
+  current: boolean;
+}
+
+export interface ClashProxy {
+  name: string;
+  type: string;
+  all?: string[];
+  now?: string;
+  history?: { time: string; delay: number }[];
+  udp?: boolean;
+}
+
+export interface ClashProvider {
+  name: string;
+  type: string;
+  vehicleType: string;
+  updatedAt?: string;
+  proxies?: ClashProxy[];
+  subscriptionInfo?: {
+    Upload?: number;
+    Download?: number;
+    Total?: number;
+    Expire?: number;
+  };
+}
+
+export interface ClashConnection {
+  id: string;
+  metadata: {
+    network: string;
+    type: string;
+    sourceIP: string;
+    destinationIP: string;
+    sourcePort: string;
+    destinationPort: string;
+    host: string;
+    process?: string;
+    processPath?: string;
+  };
+  upload: number;
+  download: number;
+  start: string;
+  chains: string[];
+  rule: string;
+  rulePayload: string;
+}
+
+export interface ClashRule {
+  type: string;
+  payload: string;
+  proxy: string;
+}
+
+export interface ClashRuleProvider {
+  name: string;
+  behavior: string;
+  vehicleType: string;
+  ruleCount: number;
+  updatedAt?: string;
+}

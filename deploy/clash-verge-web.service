@@ -1,0 +1,16 @@
+[Unit]
+Description=Clash Verge Web (Rust + Mihomo unified web console)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/clash-verge-web
+Environment=CVW_DATA_DIR=/opt/clash-verge-web/data
+Environment=RUST_LOG=clash_verge_web=info
+ExecStart=/opt/clash-verge-web/bin/clash-verge-web
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,483 @@
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use uuid::Uuid;
+
+pub fn atomic_write(path: &Path, content: &[u8]) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension(format!("tmp-{}", Uuid::new_v4()));
+    fs::write(&tmp, content).with_context(|| format!("write temp file {:?}", tmp))?;
+    fs::rename(&tmp, path).with_context(|| format!("rename {:?} -> {:?}", tmp, path))?;
+    Ok(())
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TunSettings {
+    pub enable: bool,
+    pub stack: String,
+    pub device: String,
+    pub auto_route: bool,
+    pub strict_route: bool,
+    pub auto_detect_interface: bool,
+    pub dns_hijack: Vec<String>,
+    pub mtu: u32,
+}
+
+impl Default for TunSettings {
+    fn default() -> Self {
+        Self {
+            enable: false,
+            stack: "mixed".to_string(),
+            device: "MetaWeb".to_string(),
+            auto_route: true,
+            strict_route: false,
+            auto_detect_interface: true,
+            dns_hijack: vec!["any:53".to_string()],
+            mtu: 1500,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DnsSettings {
+    pub override_enabled: bool,
+    pub enable: bool,
+    pub ipv6: bool,
+    pub enhanced_mode: String,
+    pub fake_ip_range: String,
+    pub respect_rules: bool,
+    pub use_hosts: bool,
+    pub default_nameserver: Vec<String>,
+    pub nameserver: Vec<String>,
+    pub proxy_server_nameserver: Vec<String>,
+    pub fake_ip_filter: Vec<String>,
+}
+
+impl Default for DnsSettings {
+    fn default() -> Self {
+        Self {
+            override_enabled: true,
+            enable: true,
+            ipv6: false,
+            enhanced_mode: "fake-ip".to_string(),
+            fake_ip_range: "198.18.0.1/16".to_string(),
+            respect_rules: false,
+            use_hosts: false,
+            default_nameserver: vec![
+                "223.5.5.5".to_string(),
+                "119.29.29.29".to_string(),
+                "8.8.8.8".to_string(),
+            ],
+            nameserver: vec![
+                "https://doh.pub/dns-query".to_string(),
+                "https://dns.alidns.com/dns-query".to_string(),
+            ],
+            proxy_server_nameserver: vec![
+                "https://doh.pub/dns-query".to_string(),
+                "https://dns.alidns.com/dns-query".to_string(),
+            ],
+            fake_ip_filter: vec![
+                "*.lan".to_string(),
+                "*.local".to_string(),
+                "*.arpa".to_string(),
+                "time.*.com".to_string(),
+                "ntp.*.com".to_string(),
+                "+.market.xiaomi.com".to_string(),
+                "localhost.ptlogin2.qq.com".to_string(),
+                "*.msftncsi.com".to_string(),
+                "www.msftconnecttest.com".to_string(),
+            ],
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppSettings {
+    pub web_bind: String,
+    pub web_port: u16,
+    pub controller_port: u16,
+    #[serde(skip_serializing)]
+    pub controller_secret: String,
+    pub mixed_port: u16,
+    pub socks_port: u16,
+    pub socks_enabled: bool,
+    pub http_port: u16,
+    pub http_enabled: bool,
+    pub redir_port: u16,
+    pub redir_enabled: bool,
+    pub tproxy_port: u16,
+    pub tproxy_enabled: bool,
+    pub allow_lan: bool,
+    pub bind_address: String,
+    pub mode: String,
+    pub log_level: String,
+    pub ipv6: bool,
+    pub unified_delay: bool,
+    pub tcp_concurrent: bool,
+    pub store_selected: bool,
+    pub geodata_mode: bool,
+    pub tun: TunSettings,
+    pub dns: DnsSettings,
+    pub theme: String,
+    pub language: String,
+    pub mihomo_bin: String,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        let secret = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+        Self {
+            web_bind: "0.0.0.0".to_string(),
+            web_port: 18088,
+            controller_port: 19097,
+            controller_secret: secret,
+            mixed_port: 17890,
+            socks_port: 17898,
+            socks_enabled: false,
+            http_port: 17899,
+            http_enabled: false,
+            redir_port: 17895,
+            redir_enabled: false,
+            tproxy_port: 17896,
+            tproxy_enabled: false,
+            allow_lan: true,
+            bind_address: "*".to_string(),
+            mode: "rule".to_string(),
+            log_level: "info".to_string(),
+            ipv6: true,
+            unified_delay: true,
+            tcp_concurrent: true,
+            store_selected: true,
+            geodata_mode: true,
+            tun: TunSettings::default(),
+            dns: DnsSettings::default(),
+            theme: "system".to_string(),
+            language: "zh".to_string(),
+            mihomo_bin: "/opt/clash-verge-web/bin/mihomo".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct SubscriptionExtra {
+    pub upload: u64,
+    pub download: u64,
+    pub total: u64,
+    pub expire: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct EnhancementSet {
+    pub merge: String,
+    pub script: String,
+    pub rules: String,
+    pub proxies: String,
+    pub groups: String,
+}
+
+impl EnhancementSet {
+    pub fn with_defaults() -> Self {
+        Self {
+            merge: "# YAML Merge overlay\n".to_string(),
+            script: "// Define main function (script entry)\n\nfunction main(config, profileName) {\n  return config;\n}\n".to_string(),
+            rules: "# Rules enhancement (prepend / append / delete)\nprepend: []\nappend: []\ndelete: []\n".to_string(),
+            proxies: "# Proxies enhancement (prepend / append / delete)\nprepend: []\nappend: []\ndelete: []\n".to_string(),
+            groups: "# Groups enhancement (prepend / append / delete)\nprepend: []\nappend: []\ndelete: []\n".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ProfileType {
+    Remote,
+    Local,
+    Collection,
+}
+
+impl Default for ProfileType {
+    fn default() -> Self {
+        ProfileType::Remote
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CollectionConfig {
+    pub sources: Vec<String>,
+    pub include_manual_nodes: bool,
+    pub add_prefix: bool,
+    pub filter_regex: String,
+    pub exclude_regex: String,
+    pub test_url: String,
+    pub test_interval: u64,
+    pub default_match_group: String,
+}
+
+impl Default for CollectionConfig {
+    fn default() -> Self {
+        Self {
+            sources: Vec::new(),
+            include_manual_nodes: true,
+            add_prefix: true,
+            filter_regex: String::new(),
+            exclude_regex: "(?i)(剩余流量|套餐到期|官网|失联|防丢|过期|到期|流量|重置|地址|群组|通知|客服)".to_string(),
+            test_url: "https://www.gstatic.com/generate_204".to_string(),
+            test_interval: 300,
+            default_match_group: "手动选择".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProfileMeta {
+    pub id: String,
+    pub name: String,
+    #[serde(rename = "type")]
+    pub profile_type: ProfileType,
+    pub url: Option<String>,
+    pub home: Option<String>,
+    pub desc: String,
+    pub user_agent: String,
+    pub update_interval_minutes: u64,
+    pub allow_auto_update: bool,
+    pub self_proxy: bool,
+    pub custom_proxy: Option<String>,
+    pub updated_at: Option<i64>,
+    pub last_error: Option<String>,
+    pub node_count: usize,
+    pub extra: Option<SubscriptionExtra>,
+    pub selected: HashMap<String, String>,
+    pub collection: Option<CollectionConfig>,
+    pub enable_global_enhancements: bool,
+}
+
+impl Default for ProfileMeta {
+    fn default() -> Self {
+        Self {
+            id: Uuid::new_v4().to_string(),
+            name: "Untitled".to_string(),
+            profile_type: ProfileType::Remote,
+            url: None,
+            home: None,
+            desc: String::new(),
+            user_agent: "clash-verge/v2.6.0".to_string(),
+            update_interval_minutes: 1440,
+            allow_auto_update: true,
+            self_proxy: false,
+            custom_proxy: None,
+            updated_at: None,
+            last_error: None,
+            node_count: 0,
+            extra: None,
+            selected: HashMap::new(),
+            collection: None,
+            enable_global_enhancements: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ManualNode {
+    pub id: String,
+    pub name: String,
+    pub enabled: bool,
+    pub protocol: String,
+    pub server: String,
+    pub port: u16,
+    pub raw_yaml: String,
+}
+
+impl Default for ManualNode {
+    fn default() -> Self {
+        Self {
+            id: Uuid::new_v4().to_string(),
+            name: String::new(),
+            enabled: true,
+            protocol: String::new(),
+            server: String::new(),
+            port: 0,
+            raw_yaml: String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StoreData {
+    pub settings: AppSettings,
+    pub active_profile_id: Option<String>,
+    pub profiles: Vec<ProfileMeta>,
+    pub manual_nodes: Vec<ManualNode>,
+    pub global_enhancements: EnhancementSet,
+}
+
+impl Default for StoreData {
+    fn default() -> Self {
+        Self {
+            settings: AppSettings::default(),
+            active_profile_id: None,
+            profiles: Vec::new(),
+            manual_nodes: Vec::new(),
+            global_enhancements: EnhancementSet::with_defaults(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionRecord {
+    pub id: String,
+    pub token_hash: String,
+    pub created_at: i64,
+    pub expires_at: i64,
+    pub last_seen_at: i64,
+    pub user_agent: String,
+    pub remote_ip: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuthStore {
+    pub username: String,
+    pub password_hash: String,
+    pub sessions: Vec<SessionRecord>,
+}
+
+pub struct DataPaths {
+    pub root: PathBuf,
+}
+
+impl DataPaths {
+    pub fn new(root: PathBuf) -> Self {
+        Self { root }
+    }
+
+    pub fn ensure_dirs(&self) -> Result<()> {
+        fs::create_dir_all(&self.root)?;
+        fs::create_dir_all(self.profiles_dir())?;
+        fs::create_dir_all(self.enhancements_dir())?;
+        fs::create_dir_all(self.mihomo_home())?;
+        Ok(())
+    }
+
+    pub fn store_file(&self) -> PathBuf {
+        self.root.join("store.json")
+    }
+
+    pub fn auth_file(&self) -> PathBuf {
+        self.root.join("auth.json")
+    }
+
+    pub fn init_creds_file(&self) -> PathBuf {
+        self.root.join("initial_credentials.txt")
+    }
+
+    pub fn profiles_dir(&self) -> PathBuf {
+        self.root.join("profiles")
+    }
+
+    pub fn profile_yaml(&self, id: &str) -> PathBuf {
+        self.profiles_dir().join(format!("{}.yaml", id))
+    }
+
+    pub fn enhancements_dir(&self) -> PathBuf {
+        self.root.join("enhancements")
+    }
+
+    pub fn profile_enhancement_file(&self, id: &str, kind: &str) -> PathBuf {
+        let ext = if kind == "script" { "js" } else { "yaml" };
+        self.enhancements_dir().join(format!("{}.{}.{}", id, kind, ext))
+    }
+
+    pub fn mihomo_home(&self) -> PathBuf {
+        self.root.join("mihomo")
+    }
+
+    pub fn active_config(&self) -> PathBuf {
+        self.mihomo_home().join("config.yaml")
+    }
+
+    pub fn load_store(&self) -> Result<StoreData> {
+        let p = self.store_file();
+        if !p.exists() {
+            let data = StoreData::default();
+            self.save_store(&data)?;
+            return Ok(data);
+        }
+        let raw = fs::read_to_string(&p).with_context(|| format!("read {:?}", p))?;
+        let mut data: StoreData =
+            serde_json::from_str(&raw).with_context(|| format!("parse {:?}", p))?;
+        if data.settings.controller_secret.is_empty() {
+            data.settings.controller_secret =
+                format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+            self.save_store(&data)?;
+        }
+        Ok(data)
+    }
+
+    pub fn save_store(&self, data: &StoreData) -> Result<()> {
+        let json = serde_json::to_vec_pretty(data)?;
+        atomic_write(&self.store_file(), &json)
+    }
+
+    pub fn save_auth(&self, auth: &AuthStore) -> Result<()> {
+        let json = serde_json::to_vec_pretty(auth)?;
+        atomic_write(&self.auth_file(), &json)
+    }
+
+    pub fn read_profile_yaml(&self, id: &str) -> String {
+        fs::read_to_string(self.profile_yaml(id)).unwrap_or_default()
+    }
+
+    pub fn write_profile_yaml(&self, id: &str, content: &str) -> Result<()> {
+        atomic_write(&self.profile_yaml(id), content.as_bytes())
+    }
+
+    pub fn delete_profile_files(&self, id: &str) {
+        let _ = fs::remove_file(self.profile_yaml(id));
+        for kind in ["merge", "script", "rules", "proxies", "groups"] {
+            let _ = fs::remove_file(self.profile_enhancement_file(id, kind));
+        }
+    }
+
+    pub fn read_enhancement_set(&self, id: &str) -> EnhancementSet {
+        let defaults = EnhancementSet::with_defaults();
+        let read = |kind: &str, fallback: String| {
+            fs::read_to_string(self.profile_enhancement_file(id, kind)).unwrap_or(fallback)
+        };
+        EnhancementSet {
+            merge: read("merge", defaults.merge),
+            script: read("script", defaults.script),
+            rules: read("rules", defaults.rules),
+            proxies: read("proxies", defaults.proxies),
+            groups: read("groups", defaults.groups),
+        }
+    }
+
+    pub fn write_enhancement_kind(&self, id: &str, kind: &str, content: &str) -> Result<()> {
+        atomic_write(&self.profile_enhancement_file(id, kind), content.as_bytes())
+    }
+
+    pub fn write_enhancement_set(&self, id: &str, set: &EnhancementSet) -> Result<()> {
+        self.write_enhancement_kind(id, "merge", &set.merge)?;
+        self.write_enhancement_kind(id, "script", &set.script)?;
+        self.write_enhancement_kind(id, "rules", &set.rules)?;
+        self.write_enhancement_kind(id, "proxies", &set.proxies)?;
+        self.write_enhancement_kind(id, "groups", &set.groups)?;
+        Ok(())
+    }
+}
+
+pub fn now_ts() -> i64 {
+    chrono::Utc::now().timestamp()
+}
