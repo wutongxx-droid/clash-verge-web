@@ -1,4 +1,5 @@
 use crate::config::{AuthStore, DataPaths, StoreData};
+use crate::telemetry::SharedTelemetry;
 use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::process::Child;
@@ -12,6 +13,7 @@ pub struct AppState {
     pub mihomo: Arc<Mutex<MihomoProcess>>,
     pub http_client: reqwest::Client,
     pub backoff: Arc<Mutex<HashMap<String, BackoffState>>>,
+    pub telemetry: SharedTelemetry,
 }
 
 #[derive(Default)]

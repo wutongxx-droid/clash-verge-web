@@ -109,6 +109,12 @@ pub fn build_router(state: AppState) -> Router {
         .route("/backup/import", post(post_backup_import))
         .route("/import/clash-verge-zip", post(post_import_cv_zip))
         .route("/import/clash-verge-dir", post(post_import_cv_dir))
+        // Telemetry & Logs history
+        .route("/telemetry/traffic", get(get_telemetry_traffic))
+        .route("/telemetry/summary", get(get_telemetry_summary))
+        .route("/logs/history", get(get_logs_history))
+        .route("/logs/clear", delete(delete_logs_clear))
+        .route("/logs/download", get(get_logs_download))
         // Same-origin Mihomo controller proxy (REST + WebSocket)
         .route("/clash-ws/*path", get(proxy_ws))
         .route("/clash/*path", any(proxy_http))
@@ -1048,4 +1054,234 @@ async fn post_import_cv_dir(
         Ok(v) => Json(v).into_response(),
         Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
     }
+}
+
+// --- Telemetry & Logs History ---
+
+#[derive(Deserialize)]
+struct TrafficQuery {
+    window: Option<String>,
+}
+
+async fn get_telemetry_traffic(
+    State(state): State<AppState>,
+    axum::extract::Query(q): axum::extract::Query<TrafficQuery>,
+) -> impl IntoResponse {
+    let win = q.window.unwrap_or_else(|| "5m".to_string());
+    let now = crate::config::now_ts();
+    let t = state.telemetry.read().await;
+    let points: Vec<crate::telemetry::TrafficPoint> = match win.as_str() {
+        "1m" => t
+            .sec_points
+            .iter()
+            .filter(|p| now - p.ts <= 60)
+            .cloned()
+            .collect(),
+        "5m" => t
+            .sec_points
+            .iter()
+            .filter(|p| now - p.ts <= 300)
+            .cloned()
+            .collect(),
+        "15m" => t.sec_points.iter().cloned().collect(),
+        "1h" => t
+            .min_points
+            .iter()
+            .filter(|p| now - p.ts <= 3600)
+            .cloned()
+            .collect(),
+        "6h" => t
+            .min_points
+            .iter()
+            .filter(|p| now - p.ts <= 21600)
+            .cloned()
+            .collect(),
+        "24h" => t.min_points.iter().cloned().collect(),
+        _ => t
+            .sec_points
+            .iter()
+            .filter(|p| now - p.ts <= 300)
+            .cloned()
+            .collect(),
+    };
+    let peak_up = points.iter().map(|p| p.up).max().unwrap_or(0);
+    let peak_down = points.iter().map(|p| p.down).max().unwrap_or(0);
+    let avg_up = if points.is_empty() {
+        0
+    } else {
+        points.iter().map(|p| p.up).sum::<u64>() / (points.len() as u64)
+    };
+    let avg_down = if points.is_empty() {
+        0
+    } else {
+        points.iter().map(|p| p.down).sum::<u64>() / (points.len() as u64)
+    };
+    Json(serde_json::json!({
+        "window": win,
+        "points": points,
+        "peak_up": peak_up,
+        "peak_down": peak_down,
+        "avg_up": avg_up,
+        "avg_down": avg_down,
+        "ws_connected": t.ws_connected,
+    }))
+}
+
+async fn get_telemetry_summary(State(state): State<AppState>) -> impl IntoResponse {
+    let today_key = chrono::Local::now().format("%Y-%m-%d").to_string();
+    let t = state.telemetry.read().await;
+    let today = t
+        .daily
+        .iter()
+        .find(|d| d.date == today_key)
+        .cloned()
+        .unwrap_or(crate::telemetry::DailyTraffic {
+            date: today_key,
+            up: 0,
+            down: 0,
+        });
+    let latest = t.sec_points.back().cloned();
+    Json(serde_json::json!({
+        "current_up": latest.as_ref().map(|p| p.up).unwrap_or(0),
+        "current_down": latest.as_ref().map(|p| p.down).unwrap_or(0),
+        "today": today,
+        "upload_total": t.upload_total,
+        "download_total": t.download_total,
+        "memory_inuse": t.memory_inuse,
+        "conn_count": t.conn_count,
+        "ws_connected": t.ws_connected,
+        "daily": t.daily,
+        "top_hosts": t.top_hosts,
+        "top_nodes": t.top_nodes,
+        "top_rules": t.top_rules,
+    }))
+}
+
+#[derive(Deserialize)]
+struct LogsQuery {
+    source: Option<String>,
+    level: Option<String>,
+    q: Option<String>,
+    limit: Option<usize>,
+}
+
+fn read_process_log_tail(path: &std::path::Path, limit: usize) -> Vec<crate::telemetry::LogRecord> {
+    let Ok(txt) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let lines: Vec<&str> = txt.lines().rev().take(limit).collect();
+    let mut out = Vec::new();
+    for (i, line) in lines.into_iter().rev().enumerate() {
+        let low = line.to_ascii_lowercase();
+        let level = if low.contains("level=error") || low.contains("error") {
+            "error"
+        } else if low.contains("level=warning") || low.contains("warn") {
+            "warning"
+        } else if low.contains("level=debug") {
+            "debug"
+        } else {
+            "info"
+        };
+        out.push(crate::telemetry::LogRecord {
+            id: (i + 1) as u64,
+            ts: crate::config::now_ts(),
+            level: level.to_string(),
+            payload: line.to_string(),
+        });
+    }
+    out
+}
+
+async fn get_logs_history(
+    State(state): State<AppState>,
+    axum::extract::Query(q): axum::extract::Query<LogsQuery>,
+) -> impl IntoResponse {
+    let source = q.source.unwrap_or_else(|| "mihomo".to_string());
+    let limit = q.limit.unwrap_or(500).min(2000);
+    let level_filter = q.level.unwrap_or_else(|| "all".to_string());
+    let keyword = q.q.unwrap_or_default().to_ascii_lowercase();
+
+    let records = if source == "process" {
+        read_process_log_tail(&state.paths.mihomo_home().join("mihomo-process.log"), 2000)
+    } else {
+        state.telemetry.read().await.logs.iter().cloned().collect()
+    };
+
+    let mut counts = serde_json::json!({
+        "debug": 0,
+        "info": 0,
+        "warning": 0,
+        "error": 0,
+        "total": records.len(),
+    });
+    for r in &records {
+        if let Some(c) = counts.get_mut(&r.level).and_then(|v| v.as_u64()) {
+            counts[&r.level] = serde_json::json!(c + 1);
+        }
+    }
+
+    let filtered: Vec<_> = records
+        .into_iter()
+        .filter(|r| level_filter == "all" || r.level == level_filter)
+        .filter(|r| keyword.is_empty() || r.payload.to_ascii_lowercase().contains(&keyword))
+        .rev()
+        .take(limit)
+        .collect();
+
+    Json(serde_json::json!({
+        "source": source,
+        "counts": counts,
+        "logs": filtered,
+    }))
+}
+
+#[derive(Deserialize)]
+struct LogSourceQuery {
+    source: Option<String>,
+}
+
+async fn delete_logs_clear(
+    State(state): State<AppState>,
+    axum::extract::Query(q): axum::extract::Query<LogSourceQuery>,
+) -> impl IntoResponse {
+    let source = q.source.unwrap_or_else(|| "mihomo".to_string());
+    if source == "process" {
+        let p = state.paths.mihomo_home().join("mihomo-process.log");
+        let _ = std::fs::write(p, b"");
+    } else {
+        state.telemetry.write().await.logs.clear();
+    }
+    Json(serde_json::json!({ "ok": true }))
+}
+
+async fn get_logs_download(
+    State(state): State<AppState>,
+    axum::extract::Query(q): axum::extract::Query<LogSourceQuery>,
+) -> Response {
+    let source = q.source.unwrap_or_else(|| "mihomo".to_string());
+    let text = if source == "process" {
+        std::fs::read_to_string(state.paths.mihomo_home().join("mihomo-process.log"))
+            .unwrap_or_default()
+    } else {
+        let t = state.telemetry.read().await;
+        t.logs
+            .iter()
+            .map(|r| {
+                let dt = chrono::DateTime::from_timestamp(r.ts, 0)
+                    .map(|d| d.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M:%S").to_string())
+                    .unwrap_or_default();
+                format!("[{}] [{}] {}", dt, r.level.to_ascii_uppercase(), r.payload)
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+        .header(
+            header::CONTENT_DISPOSITION,
+            format!("attachment; filename=\"clash-verge-web-{}.log\"", source),
+        )
+        .body(axum::body::Body::from(text))
+        .unwrap()
 }

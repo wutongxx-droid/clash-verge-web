@@ -8,6 +8,7 @@ mod proxy_api;
 mod routes;
 mod rules_engine;
 mod state;
+mod telemetry;
 
 use crate::auth::load_or_init_auth;
 use crate::config::DataPaths;
@@ -54,6 +55,8 @@ async fn main() -> Result<()> {
         .timeout(std::time::Duration::from_secs(30))
         .build()?;
 
+    let telemetry = telemetry::load_telemetry(&paths.root.join("telemetry.json"));
+
     let state = AppState {
         paths,
         store: Arc::new(RwLock::new(store_data)),
@@ -61,6 +64,7 @@ async fn main() -> Result<()> {
         mihomo: Arc::new(Mutex::new(MihomoProcess::default())),
         http_client,
         backoff: Arc::new(Mutex::new(HashMap::new())),
+        telemetry,
     };
 
     // Start Mihomo core with active profile (or minimal fallback)
@@ -71,8 +75,9 @@ async fn main() -> Result<()> {
         }
     }
 
-    // Start background auto-update scheduler
+    // Start background auto-update scheduler & telemetry collectors
     spawn_scheduler(state.clone());
+    telemetry::spawn_collectors(state.clone());
 
     let app = build_router(state.clone());
     let addr: SocketAddr = format!("{}:{}", web_bind, web_port).parse()?;

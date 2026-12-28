@@ -2,12 +2,15 @@ import type {
   AppSettings,
   CoreStatus,
   EnhancementSet,
+  LogsHistoryResponse,
   ManualNode,
   ProfileMeta,
   RuleProviderItem,
   RulesDetailResponse,
   RuleTestResult,
   SessionInfo,
+  TelemetrySummary,
+  TrafficWindowResponse,
 } from "./types";
 
 async function req<T>(url: string, init?: RequestInit): Promise<T> {
@@ -218,6 +221,30 @@ export const api = {
     }),
   deleteRuleProvider: (id: string) =>
     req<{ ok: boolean }>(`/api/rule-providers/${id}`, { method: "DELETE" }),
+
+  // Telemetry & Logs History
+  getTelemetryTraffic: (window: string) =>
+    req<TrafficWindowResponse>(
+      `/api/telemetry/traffic?window=${encodeURIComponent(window)}`
+    ),
+  getTelemetrySummary: () => req<TelemetrySummary>("/api/telemetry/summary"),
+  getLogsHistory: (params: {
+    source?: string;
+    level?: string;
+    q?: string;
+    limit?: number;
+  }) => {
+    const qs = new URLSearchParams();
+    if (params.source) qs.set("source", params.source);
+    if (params.level) qs.set("level", params.level);
+    if (params.q) qs.set("q", params.q);
+    if (params.limit) qs.set("limit", String(params.limit));
+    return req<LogsHistoryResponse>(`/api/logs/history?${qs.toString()}`);
+  },
+  clearLogs: (source: string) =>
+    req<{ ok: boolean }>(`/api/logs/clear?source=${encodeURIComponent(source)}`, {
+      method: "DELETE",
+    }),
 
   // Same-origin Mihomo REST API
   clash: <T = any>(path: string, init?: RequestInit) =>

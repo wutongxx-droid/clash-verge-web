@@ -244,3 +244,67 @@ export interface RuleTestResult {
   confidence: "exact" | "best_effort" | "none" | string;
   notes: string[];
 }
+
+export interface TrafficPoint {
+  ts: number;
+  up: number;
+  down: number;
+}
+
+export interface TrafficWindowResponse {
+  window: string;
+  points: TrafficPoint[];
+  peak_up: number;
+  peak_down: number;
+  avg_up: number;
+  avg_down: number;
+  ws_connected: boolean;
+}
+
+export interface DailyTraffic {
+  date: string;
+  up: number;
+  down: number;
+}
+
+export interface RankItem {
+  name: string;
+  up: number;
+  down: number;
+  total: number;
+  count: number;
+}
+
+export interface TelemetrySummary {
+  current_up: number;
+  current_down: number;
+  today: DailyTraffic;
+  upload_total: number;
+  download_total: number;
+  memory_inuse: number;
+  conn_count: number;
+  ws_connected: boolean;
+  daily: DailyTraffic[];
+  top_hosts: RankItem[];
+  top_nodes: RankItem[];
+  top_rules: RankItem[];
+}
+
+export interface LogRecord {
+  id: number;
+  ts: number;
+  level: string;
+  payload: string;
+}
+
+export interface LogsHistoryResponse {
+  source: string;
+  counts: {
+    debug: number;
+    info: number;
+    warning: number;
+    error: number;
+    total: number;
+  };
+  logs: LogRecord[];
+}
