@@ -444,14 +444,21 @@ async fn create_profile(
         }
     }
 
-    // For remote profiles, immediately attempt initial download
+    // For remote profiles, immediately attempt initial download;
+    // for collections, compose immediately from existing cached sources (instant!).
     if meta.profile_type == ProfileType::Remote && meta.url.is_some() {
         if let Ok(updated) = refresh_profile(&state, &id).await {
             meta = updated;
         }
     } else if meta.profile_type == ProfileType::Collection {
-        if let Ok(updated) = refresh_profile(&state, &id).await {
-            meta = updated;
+        if let Ok((_, count)) = compose_profile_yaml(&state, &id).await {
+            let mut store = state.store.write().await;
+            if let Some(p) = store.profiles.iter_mut().find(|p| p.id == id) {
+                p.node_count = count;
+                p.updated_at = Some(crate::config::now_ts());
+                meta = p.clone();
+            }
+            let _ = state.paths.save_store(&store);
         }
     }
 
