@@ -189,11 +189,17 @@ pub async fn require_auth(
     next: Next,
 ) -> Response {
     let path = req.uri().path().to_string();
-    if path == "/api/health"
-        || path == "/api/auth/login"
-        || path == "/api/auth/status"
-        || path == "/api/auth/logout"
-    {
+    if matches!(
+        path.as_str(),
+        "/health"
+            | "/auth/login"
+            | "/auth/status"
+            | "/auth/logout"
+            | "/api/health"
+            | "/api/auth/login"
+            | "/api/auth/status"
+            | "/api/auth/logout"
+    ) {
         return next.run(req).await;
     }
 
