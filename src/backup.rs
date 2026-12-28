@@ -41,7 +41,7 @@ struct CvSelected {
     now: String,
 }
 
-#[derive(Debug, Deserialize, Default)]
+#[derive(Debug, Clone, Deserialize, Default)]
 #[serde(default)]
 struct CvOption {
     user_agent: Option<String>,
