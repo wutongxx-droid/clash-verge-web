@@ -1069,41 +1069,13 @@ async fn get_telemetry_traffic(
 ) -> impl IntoResponse {
     let win = q.window.unwrap_or_else(|| "5m".to_string());
     let now = crate::config::now_ts();
-    let t = state.telemetry.read().await;
-    let points: Vec<crate::telemetry::TrafficPoint> = match win.as_str() {
-        "1m" => t
-            .sec_points
-            .iter()
-            .filter(|p| now - p.ts <= 60)
-            .cloned()
-            .collect(),
-        "5m" => t
-            .sec_points
-            .iter()
-            .filter(|p| now - p.ts <= 300)
-            .cloned()
-            .collect(),
-        "15m" => t.sec_points.iter().cloned().collect(),
-        "1h" => t
-            .min_points
-            .iter()
-            .filter(|p| now - p.ts <= 3600)
-            .cloned()
-            .collect(),
-        "6h" => t
-            .min_points
-            .iter()
-            .filter(|p| now - p.ts <= 21600)
-            .cloned()
-            .collect(),
-        "24h" => t.min_points.iter().cloned().collect(),
-        _ => t
-            .sec_points
-            .iter()
-            .filter(|p| now - p.ts <= 300)
-            .cloned()
-            .collect(),
-    };
+    let ws_connected = state.telemetry.live.read().await.ws_connected;
+    let tel = state.telemetry.clone();
+    let w_clone = win.clone();
+    let points = tokio::task::spawn_blocking(move || tel.query_traffic(&w_clone, now))
+        .await
+        .unwrap_or_default();
+
     let peak_up = points.iter().map(|p| p.up).max().unwrap_or(0);
     let peak_down = points.iter().map(|p| p.down).max().unwrap_or(0);
     let avg_up = if points.is_empty() {
@@ -1123,15 +1095,17 @@ async fn get_telemetry_traffic(
         "peak_down": peak_down,
         "avg_up": avg_up,
         "avg_down": avg_down,
-        "ws_connected": t.ws_connected,
+        "ws_connected": ws_connected,
     }))
 }
 
 async fn get_telemetry_summary(State(state): State<AppState>) -> impl IntoResponse {
     let today_key = chrono::Local::now().format("%Y-%m-%d").to_string();
-    let t = state.telemetry.read().await;
-    let today = t
-        .daily
+    let tel = state.telemetry.clone();
+    let daily = tokio::task::spawn_blocking(move || tel.query_daily())
+        .await
+        .unwrap_or_default();
+    let today = daily
         .iter()
         .find(|d| d.date == today_key)
         .cloned()
@@ -1140,20 +1114,20 @@ async fn get_telemetry_summary(State(state): State<AppState>) -> impl IntoRespon
             up: 0,
             down: 0,
         });
-    let latest = t.sec_points.back().cloned();
+    let live = state.telemetry.live.read().await;
     Json(serde_json::json!({
-        "current_up": latest.as_ref().map(|p| p.up).unwrap_or(0),
-        "current_down": latest.as_ref().map(|p| p.down).unwrap_or(0),
+        "current_up": live.current_up,
+        "current_down": live.current_down,
         "today": today,
-        "upload_total": t.upload_total,
-        "download_total": t.download_total,
-        "memory_inuse": t.memory_inuse,
-        "conn_count": t.conn_count,
-        "ws_connected": t.ws_connected,
-        "daily": t.daily,
-        "top_hosts": t.top_hosts,
-        "top_nodes": t.top_nodes,
-        "top_rules": t.top_rules,
+        "upload_total": live.upload_total,
+        "download_total": live.download_total,
+        "memory_inuse": live.memory_inuse,
+        "conn_count": live.conn_count,
+        "ws_connected": live.ws_connected,
+        "daily": daily,
+        "top_hosts": live.top_hosts,
+        "top_nodes": live.top_nodes,
+        "top_rules": live.top_rules,
     }))
 }
 
@@ -1199,47 +1173,59 @@ async fn get_logs_history(
     let source = q.source.unwrap_or_else(|| "mihomo".to_string());
     let limit = q.limit.unwrap_or(500).min(2000);
     let level_filter = q.level.unwrap_or_else(|| "all".to_string());
-    let keyword = q.q.unwrap_or_default().to_ascii_lowercase();
+    let keyword = q.q.unwrap_or_default();
 
-    let records = if source == "process" {
-        read_process_log_tail(&state.paths.mihomo_home().join("mihomo-process.log"), 2000)
-    } else {
-        let t = state.telemetry.read().await;
-        let mut combined: Vec<crate::telemetry::LogRecord> = t
-            .logs
-            .iter()
-            .chain(t.debug_logs.iter())
-            .cloned()
-            .collect();
-        combined.sort_by_key(|r| r.id);
-        combined
-    };
-
-    let mut counts = serde_json::json!({
-        "debug": 0,
-        "info": 0,
-        "warning": 0,
-        "error": 0,
-        "total": records.len(),
-    });
-    for r in &records {
-        if let Some(c) = counts.get_mut(&r.level).and_then(|v| v.as_u64()) {
-            counts[&r.level] = serde_json::json!(c + 1);
+    if source == "process" {
+        let records = read_process_log_tail(&state.paths.mihomo_home().join("mihomo-process.log"), 2000);
+        let mut counts = serde_json::json!({
+            "debug": 0,
+            "info": 0,
+            "warning": 0,
+            "error": 0,
+            "total": records.len(),
+        });
+        for r in &records {
+            if let Some(c) = counts.get_mut(&r.level).and_then(|v| v.as_u64()) {
+                counts[&r.level] = serde_json::json!(c + 1);
+            }
         }
+        let kw_low = keyword.to_ascii_lowercase();
+        let filtered: Vec<_> = records
+            .into_iter()
+            .filter(|r| level_filter == "all" || r.level == level_filter)
+            .filter(|r| kw_low.is_empty() || r.payload.to_ascii_lowercase().contains(&kw_low))
+            .rev()
+            .take(limit)
+            .collect();
+        return Json(serde_json::json!({
+            "source": source,
+            "counts": counts,
+            "logs": filtered,
+        }));
     }
 
-    let filtered: Vec<_> = records
-        .into_iter()
-        .filter(|r| level_filter == "all" || r.level == level_filter)
-        .filter(|r| keyword.is_empty() || r.payload.to_ascii_lowercase().contains(&keyword))
-        .rev()
-        .take(limit)
-        .collect();
+    let tel = state.telemetry.clone();
+    let (counts, logs) = tokio::task::spawn_blocking(move || {
+        tel.query_logs(&level_filter, &keyword, limit)
+    })
+    .await
+    .unwrap_or_else(|_| {
+        (
+            crate::telemetry::LogCounts {
+                debug: 0,
+                info: 0,
+                warning: 0,
+                error: 0,
+                total: 0,
+            },
+            Vec::new(),
+        )
+    });
 
     Json(serde_json::json!({
         "source": source,
         "counts": counts,
-        "logs": filtered,
+        "logs": logs,
     }))
 }
 
@@ -1257,9 +1243,7 @@ async fn delete_logs_clear(
         let p = state.paths.mihomo_home().join("mihomo-process.log");
         let _ = std::fs::write(p, b"");
     } else {
-        let mut t = state.telemetry.write().await;
-        t.logs.clear();
-        t.debug_logs.clear();
+        state.telemetry.clear_logs();
     }
     Json(serde_json::json!({ "ok": true }))
 }
@@ -1273,17 +1257,10 @@ async fn get_logs_download(
         std::fs::read_to_string(state.paths.mihomo_home().join("mihomo-process.log"))
             .unwrap_or_default()
     } else {
-        let t = state.telemetry.read().await;
-        t.logs
-            .iter()
-            .map(|r| {
-                let dt = chrono::DateTime::from_timestamp(r.ts, 0)
-                    .map(|d| d.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M:%S").to_string())
-                    .unwrap_or_default();
-                format!("[{}] [{}] {}", dt, r.level.to_ascii_uppercase(), r.payload)
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
+        let tel = state.telemetry.clone();
+        tokio::task::spawn_blocking(move || tel.export_logs_text())
+            .await
+            .unwrap_or_default()
     };
     Response::builder()
         .status(StatusCode::OK)

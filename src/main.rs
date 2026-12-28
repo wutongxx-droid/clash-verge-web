@@ -55,7 +55,7 @@ async fn main() -> Result<()> {
         .timeout(std::time::Duration::from_secs(30))
         .build()?;
 
-    let telemetry = telemetry::load_telemetry(&paths.root.join("telemetry.json"));
+    let telemetry = telemetry::load_telemetry(paths.root.join("telemetry.db"));
 
     let state = AppState {
         paths,

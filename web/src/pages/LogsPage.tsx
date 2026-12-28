@@ -232,7 +232,7 @@ export const LogsPage: React.FC = () => {
             )}
           </div>
           <p className="text-xs text-slate-500">
-            后台环形缓冲保留最近 2000 条日志，切页/刷新不丢失
+            SQLite 磁盘持久化（info+ 保留 10000 条 / debug 1000 条），切页与重启均不丢失
           </p>
         </div>
 
