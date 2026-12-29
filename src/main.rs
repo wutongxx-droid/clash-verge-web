@@ -2,20 +2,23 @@ mod auth;
 mod backup;
 mod config;
 mod js_engine;
+mod kernels;
 mod mihomo;
 mod profiles;
 mod proxy_api;
 mod routes;
 mod rules_engine;
+mod singbox_compiler;
 mod state;
 mod telemetry;
 
 use crate::auth::load_or_init_auth;
 use crate::config::DataPaths;
-use crate::mihomo::{copy_geo_assets_if_missing, ensure_bootstrap_binary, start_core};
-use crate::profiles::{reapply_active_profile, spawn_scheduler};
+use crate::kernels::ensure_default_kernel_registered;
+use crate::mihomo::{copy_geo_assets_if_missing, ensure_bootstrap_binary, stop_all_instances};
+use crate::profiles::{apply_instance, ensure_default_instance, spawn_scheduler};
 use crate::routes::build_router;
-use crate::state::{AppState, MihomoProcess};
+use crate::state::AppState;
 use anyhow::Result;
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -39,7 +42,7 @@ async fn main() -> Result<()> {
     let paths = Arc::new(DataPaths::new(data_dir));
     paths.ensure_dirs()?;
 
-    let store_data = paths.load_store()?;
+    let mut store_data = paths.load_store()?;
     let auth_data = load_or_init_auth(&paths)?;
 
     let mihomo_bin = PathBuf::from(&store_data.settings.mihomo_bin);
@@ -48,8 +51,20 @@ async fn main() -> Result<()> {
     }
     copy_geo_assets_if_missing(&paths.mihomo_home());
 
+    if let Err(e) = ensure_default_kernel_registered(&paths.kernels_dir(), &mut store_data) {
+        tracing::warn!("Could not register default kernel: {}", e);
+    }
+    ensure_default_instance(&mut store_data);
+    paths.save_store(&store_data)?;
+
     let web_bind = store_data.settings.web_bind.clone();
     let web_port = store_data.settings.web_port;
+    let auto_start_ids: Vec<String> = store_data
+        .instances
+        .iter()
+        .filter(|i| i.auto_start)
+        .map(|i| i.id.clone())
+        .collect();
 
     let http_client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(30))
@@ -61,23 +76,23 @@ async fn main() -> Result<()> {
         paths,
         store: Arc::new(RwLock::new(store_data)),
         auth: Arc::new(RwLock::new(auth_data)),
-        mihomo: Arc::new(Mutex::new(MihomoProcess::default())),
+        instances: Arc::new(Mutex::new(HashMap::new())),
+        collector_handles: Arc::new(Mutex::new(HashMap::new())),
         http_client,
         backoff: Arc::new(Mutex::new(HashMap::new())),
         telemetry,
     };
 
-    // Start Mihomo core with active profile (or minimal fallback)
-    if let Err(e) = reapply_active_profile(&state).await {
-        tracing::warn!("Initial profile apply failed ({}), trying bare start", e);
-        if let Err(e2) = start_core(&state).await {
-            tracing::error!("Failed to start mihomo core on boot: {}", e2);
+    // Start all auto-start instances (default first)
+    for iid in auto_start_ids {
+        if let Err(e) = apply_instance(&state, &iid).await {
+            tracing::warn!("Failed to start instance '{}' on boot: {}", iid, e);
         }
     }
 
-    // Start background auto-update scheduler & telemetry collectors
+    // Start background auto-update scheduler & telemetry pruning
     spawn_scheduler(state.clone());
-    telemetry::spawn_collectors(state.clone());
+    telemetry::spawn_prune_task(state.clone());
 
     let app = build_router(state.clone());
     let addr: SocketAddr = format!("{}:{}", web_bind, web_port).parse()?;
@@ -109,6 +124,6 @@ async fn shutdown_signal(state: AppState) {
         _ = ctrl_c => {},
         _ = terminate => {},
     }
-    tracing::info!("Shutting down, stopping mihomo subprocess...");
-    let _ = crate::mihomo::stop_core(&state).await;
+    tracing::info!("Shutting down, stopping all kernel instances...");
+    stop_all_instances(&state).await;
 }

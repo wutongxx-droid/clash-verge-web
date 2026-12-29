@@ -2,12 +2,49 @@ export type PageId =
   | "overview"
   | "proxies"
   | "profiles"
+  | "instances"
   | "connections"
   | "rules"
   | "logs"
   | "settings";
 
+export type EngineType = "mihomo" | "sing-box";
+
+export interface KernelEntry {
+  id: string;
+  name: string;
+  engine: EngineType;
+  version: string;
+  source: string;
+  size_bytes: number;
+  created_at: number;
+  used_by?: string[];
+}
+
+export interface KernelReleaseItem {
+  tag: string;
+  prerelease: boolean;
+  published_at: string;
+  asset_name: string;
+  download_url: string;
+  size: number;
+}
+
+export interface PortBinding {
+  id: string;
+  name: string;
+  enabled: boolean;
+  protocol: "mixed" | "http" | "socks" | string;
+  port: number;
+  target: string;
+  mode: "strict" | "keep_direct" | string;
+  username: string;
+  password: string;
+}
+
 export interface CoreStatus {
+  instance_id?: string;
+  engine?: EngineType;
   running: boolean;
   pid: number | null;
   started_at: number | null;
@@ -16,8 +53,35 @@ export interface CoreStatus {
   binary_exists: boolean;
   has_rollback: boolean;
   last_error: string | null;
+  last_warnings?: string[];
   controller_port: number;
   mixed_port: number;
+}
+
+export interface InstanceConfig {
+  id: string;
+  name: string;
+  engine: EngineType;
+  kernel_id: string | null;
+  active_profile_id: string | null;
+  controller_port: number;
+  mixed_port: number;
+  socks_port: number;
+  socks_enabled: boolean;
+  http_port: number;
+  http_enabled: boolean;
+  redir_port: number;
+  redir_enabled: boolean;
+  allow_lan: boolean;
+  auto_start: boolean;
+  port_bindings: PortBinding[];
+  tun: TunSettings;
+  last_warnings: string[];
+  // Enriched by /api/instances
+  status?: CoreStatus;
+  profile_name?: string | null;
+  kernel_name?: string | null;
+  start_error?: string | null;
 }
 
 export interface TunSettings {

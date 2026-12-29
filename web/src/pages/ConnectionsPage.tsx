@@ -3,7 +3,9 @@ import { Search, Trash2, X } from "lucide-react";
 import { api, clashWsUrl, formatBytes } from "../api";
 import type { ClashConnection } from "../types";
 
-export const ConnectionsPage: React.FC = () => {
+export const ConnectionsPage: React.FC<{ instanceId: string }> = ({
+  instanceId,
+}) => {
   const [conns, setConns] = useState<ClashConnection[]>([]);
   const [totals, setTotals] = useState({ up: 0, down: 0 });
   const [query, setQuery] = useState("");
@@ -12,7 +14,7 @@ export const ConnectionsPage: React.FC = () => {
   );
 
   useEffect(() => {
-    const ws = new WebSocket(clashWsUrl("connections"));
+    const ws = new WebSocket(clashWsUrl("connections", instanceId));
     ws.onmessage = (ev) => {
       try {
         const d = JSON.parse(ev.data);
@@ -21,7 +23,7 @@ export const ConnectionsPage: React.FC = () => {
       } catch {}
     };
     return () => ws.close();
-  }, []);
+  }, [instanceId]);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -43,13 +45,15 @@ export const ConnectionsPage: React.FC = () => {
   }, [conns, query, sortBy]);
 
   const closeOne = async (id: string) => {
-    await api.clash(`connections/${encodeURIComponent(id)}`, {
-      method: "DELETE",
-    });
+    await api.clash(
+      `connections/${encodeURIComponent(id)}`,
+      { method: "DELETE" },
+      instanceId
+    );
   };
 
   const closeAll = async () => {
-    await api.clash("connections", { method: "DELETE" });
+    await api.clash("connections", { method: "DELETE" }, instanceId);
   };
 
   return (

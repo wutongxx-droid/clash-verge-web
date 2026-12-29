@@ -16,6 +16,51 @@ use tokio_tungstenite::{
     tungstenite::{client::IntoClientRequest, Message as TungMsg},
 };
 
+async fn resolve_instance_controller(
+    state: &AppState,
+    instance_id: &str,
+) -> Option<(u16, String)> {
+    let store = state.store.read().await;
+    if let Some(inst) = store.instances.iter().find(|i| i.id == instance_id) {
+        return Some((inst.controller_port, inst.controller_secret.clone()));
+    }
+    if instance_id == "default" {
+        return Some((
+            store.settings.controller_port,
+            store.settings.controller_secret.clone(),
+        ));
+    }
+    None
+}
+
+fn split_instance_query(raw_query: Option<&str>) -> (String, String) {
+    let mut instance_id = "default".to_string();
+    let mut forwarded = Vec::new();
+    if let Some(q) = raw_query {
+        for part in q.split('&') {
+            if part.is_empty() {
+                continue;
+            }
+            if let Some((k, v)) = part.split_once('=') {
+                if k == "instance" {
+                    let decoded = urlencoding::decode(v).unwrap_or_else(|_| v.into());
+                    if !decoded.trim().is_empty() {
+                        instance_id = decoded.trim().to_string();
+                    }
+                    continue;
+                }
+            }
+            forwarded.push(part);
+        }
+    }
+    let qs = if forwarded.is_empty() {
+        String::new()
+    } else {
+        format!("?{}", forwarded.join("&"))
+    };
+    (instance_id, qs)
+}
+
 pub async fn proxy_http(
     State(state): State<AppState>,
     Path(path): Path<String>,
@@ -24,15 +69,16 @@ pub async fn proxy_http(
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
-    let settings = state.store.read().await.settings.clone();
-    let query = uri
-        .query()
-        .map(|q| format!("?{}", q))
-        .unwrap_or_default();
-    let target_url = format!(
-        "http://127.0.0.1:{}/{}{}",
-        settings.controller_port, path, query
-    );
+    let (instance_id, query) = split_instance_query(uri.query());
+    let Some((port, secret)) = resolve_instance_controller(&state, &instance_id).await else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": format!("instance not found: {}", instance_id) })),
+        )
+            .into_response();
+    };
+
+    let target_url = format!("http://127.0.0.1:{}/{}{}", port, path, query);
 
     let req_method = match reqwest::Method::from_bytes(method.as_str().as_bytes()) {
         Ok(m) => m,
@@ -42,7 +88,7 @@ pub async fn proxy_http(
     let mut req = state
         .http_client
         .request(req_method, &target_url)
-        .bearer_auth(&settings.controller_secret);
+        .bearer_auth(&secret);
 
     if let Some(ct) = headers.get(header::CONTENT_TYPE) {
         if let Ok(s) = ct.to_str() {
@@ -78,7 +124,7 @@ pub async fn proxy_http(
         }
         Err(e) => (
             StatusCode::BAD_GATEWAY,
-            Json(serde_json::json!({ "error": format!("mihomo controller unreachable: {}", e) })),
+            Json(serde_json::json!({ "error": format!("controller unreachable ({}): {}", instance_id, e) })),
         )
             .into_response(),
     }
@@ -90,22 +136,27 @@ pub async fn proxy_ws(
     Query(query): Query<HashMap<String, String>>,
     ws: WebSocketUpgrade,
 ) -> Response {
-    let settings = state.store.read().await.settings.clone();
+    let instance_id = query
+        .get("instance")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "default".to_string());
+
+    let Some((port, secret)) = resolve_instance_controller(&state, &instance_id).await else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": format!("instance not found: {}", instance_id) })),
+        )
+            .into_response();
+    };
+
     let mut qs_parts: Vec<String> = query
         .iter()
-        .filter(|(k, _)| k.as_str() != "token")
+        .filter(|(k, _)| k.as_str() != "token" && k.as_str() != "instance")
         .map(|(k, v)| format!("{}={}", urlencoding::encode(k), urlencoding::encode(v)))
         .collect();
-    qs_parts.push(format!(
-        "token={}",
-        urlencoding::encode(&settings.controller_secret)
-    ));
-    let target = format!(
-        "ws://127.0.0.1:{}/{}?{}",
-        settings.controller_port,
-        path,
-        qs_parts.join("&")
-    );
+    qs_parts.push(format!("token={}", urlencoding::encode(&secret)));
+    let target = format!("ws://127.0.0.1:{}/{}?{}", port, path, qs_parts.join("&"));
     ws.on_upgrade(move |socket| handle_ws_bridge(socket, target))
 }
 

@@ -5,7 +5,11 @@ import type {
   CustomGroupItem,
   CustomGroupPreset,
   CustomGroupPreview,
+  EngineType,
   EnhancementSet,
+  InstanceConfig,
+  KernelEntry,
+  KernelReleaseItem,
   LogsHistoryResponse,
   ManualNode,
   ProfileMeta,
@@ -16,6 +20,12 @@ import type {
   TelemetrySummary,
   TrafficWindowResponse,
 } from "./types";
+
+function withInst(url: string, instanceId?: string): string {
+  const iid = instanceId || "default";
+  if (iid === "default") return url;
+  return `${url}${url.includes("?") ? "&" : "?"}instance=${encodeURIComponent(iid)}`;
+}
 
 async function req<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
@@ -70,11 +80,17 @@ export const api = {
       method: "DELETE",
     }),
 
-  // Core
-  coreStatus: () => req<CoreStatus>("/api/core/status"),
-  coreStart: () => req<CoreStatus>("/api/core/start", { method: "POST" }),
-  coreStop: () => req<CoreStatus>("/api/core/stop", { method: "POST" }),
-  coreRestart: () => req<CoreStatus>("/api/core/restart", { method: "POST" }),
+  // Core (instance-aware)
+  coreStatus: (instanceId?: string) =>
+    req<CoreStatus>(withInst("/api/core/status", instanceId)),
+  coreStart: (instanceId?: string) =>
+    req<CoreStatus>(withInst("/api/core/start", instanceId), { method: "POST" }),
+  coreStop: (instanceId?: string) =>
+    req<CoreStatus>(withInst("/api/core/stop", instanceId), { method: "POST" }),
+  coreRestart: (instanceId?: string) =>
+    req<CoreStatus>(withInst("/api/core/restart", instanceId), {
+      method: "POST",
+    }),
   coreCheckUpdate: () =>
     req<{
       latest_tag: string;
@@ -89,6 +105,70 @@ export const api = {
       body: JSON.stringify({ download_url }),
     }),
   coreRollback: () => req<CoreStatus>("/api/core/rollback", { method: "POST" }),
+
+  // Kernel Library
+  listKernels: () => req<KernelEntry[]>("/api/kernels"),
+  listKernelReleases: (engine: EngineType) =>
+    req<{ engine: EngineType; releases: KernelReleaseItem[] }>(
+      `/api/kernels/releases?engine=${encodeURIComponent(engine)}`
+    ),
+  downloadKernel: (payload: {
+    engine: EngineType;
+    name?: string;
+    download_url: string;
+  }) =>
+    req<KernelEntry>("/api/kernels/download", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  uploadKernel: (file: File, engine?: EngineType | "", name?: string) => {
+    const fd = new FormData();
+    if (engine) fd.append("engine", engine);
+    if (name) fd.append("name", name);
+    fd.append("file", file);
+    return req<KernelEntry>("/api/kernels/upload", {
+      method: "POST",
+      body: fd,
+    });
+  },
+  deleteKernel: (id: string) =>
+    req<{ ok: boolean }>(`/api/kernels/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    }),
+
+  // Multi-Instance Runtime & Port Bindings
+  listInstances: () => req<InstanceConfig[]>("/api/instances"),
+  checkInstancePorts: (candidate: Partial<InstanceConfig>) =>
+    req<{ ok: boolean; conflicts: string[] }>("/api/instances/check-ports", {
+      method: "POST",
+      body: JSON.stringify(candidate),
+    }),
+  createInstance: (payload: Partial<InstanceConfig>) =>
+    req<InstanceConfig>("/api/instances", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  updateInstance: (id: string, payload: Partial<InstanceConfig>) =>
+    req<InstanceConfig>(`/api/instances/${encodeURIComponent(id)}`, {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    }),
+  deleteInstance: (id: string) =>
+    req<{ ok: boolean }>(`/api/instances/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    }),
+  startInstance: (id: string) =>
+    req<CoreStatus>(`/api/instances/${encodeURIComponent(id)}/start`, {
+      method: "POST",
+    }),
+  stopInstance: (id: string) =>
+    req<CoreStatus>(`/api/instances/${encodeURIComponent(id)}/stop`, {
+      method: "POST",
+    }),
+  restartInstance: (id: string) =>
+    req<CoreStatus>(`/api/instances/${encodeURIComponent(id)}/restart`, {
+      method: "POST",
+    }),
 
   // Settings
   getSettings: () => req<AppSettings>("/api/settings"),
@@ -255,38 +335,49 @@ export const api = {
       method: "DELETE",
     }),
 
-  // Telemetry & Logs History
-  getTelemetryTraffic: (window: string) =>
+  // Telemetry & Logs History (instance-aware)
+  getTelemetryTraffic: (window: string, instanceId?: string) =>
     req<TrafficWindowResponse>(
-      `/api/telemetry/traffic?window=${encodeURIComponent(window)}`
+      withInst(
+        `/api/telemetry/traffic?window=${encodeURIComponent(window)}`,
+        instanceId
+      )
     ),
-  getTelemetrySummary: () => req<TelemetrySummary>("/api/telemetry/summary"),
+  getTelemetrySummary: (instanceId?: string) =>
+    req<TelemetrySummary>(withInst("/api/telemetry/summary", instanceId)),
   getLogsHistory: (params: {
     source?: string;
     level?: string;
     q?: string;
     limit?: number;
+    instance?: string;
   }) => {
     const qs = new URLSearchParams();
     if (params.source) qs.set("source", params.source);
     if (params.level) qs.set("level", params.level);
     if (params.q) qs.set("q", params.q);
     if (params.limit) qs.set("limit", String(params.limit));
+    if (params.instance && params.instance !== "default")
+      qs.set("instance", params.instance);
     return req<LogsHistoryResponse>(`/api/logs/history?${qs.toString()}`);
   },
-  clearLogs: (source: string) =>
-    req<{ ok: boolean }>(`/api/logs/clear?source=${encodeURIComponent(source)}`, {
-      method: "DELETE",
-    }),
+  clearLogs: (source: string, instanceId?: string) =>
+    req<{ ok: boolean }>(
+      withInst(`/api/logs/clear?source=${encodeURIComponent(source)}`, instanceId),
+      { method: "DELETE" }
+    ),
 
-  // Same-origin Mihomo REST API
-  clash: <T = any>(path: string, init?: RequestInit) =>
-    req<T>(`/api/clash/${path.replace(/^\//, "")}`, init),
+  // Same-origin controller REST API (Mihomo / sing-box clash_api)
+  clash: <T = any>(path: string, init?: RequestInit, instanceId?: string) =>
+    req<T>(withInst(`/api/clash/${path.replace(/^\//, "")}`, instanceId), init),
 };
 
-export function clashWsUrl(path: string): string {
+export function clashWsUrl(path: string, instanceId?: string): string {
   const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
-  return `${proto}//${window.location.host}/api/clash-ws/${path.replace(/^\//, "")}`;
+  return withInst(
+    `${proto}//${window.location.host}/api/clash-ws/${path.replace(/^\//, "")}`,
+    instanceId
+  );
 }
 
 export function formatBytes(bytes: number): string {

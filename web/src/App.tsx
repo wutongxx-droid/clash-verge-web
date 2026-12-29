@@ -1,11 +1,12 @@
 import React, { useEffect, useState } from "react";
 import { api } from "./api";
-import type { AppSettings, CoreStatus, PageId } from "./types";
+import type { AppSettings, CoreStatus, InstanceConfig, PageId } from "./types";
 import { Layout } from "./components/Layout";
 import { LoginPage } from "./components/LoginPage";
 import { OverviewPage } from "./pages/OverviewPage";
 import { ProxiesPage } from "./pages/ProxiesPage";
 import { ProfilesPage } from "./pages/ProfilesPage";
+import { InstancesPage } from "./pages/InstancesPage";
 import { ConnectionsPage } from "./pages/ConnectionsPage";
 import { RulesPage } from "./pages/RulesPage";
 import { LogsPage } from "./pages/LogsPage";
@@ -18,6 +19,10 @@ export const App: React.FC = () => {
   const [page, setPage] = useState<PageId>("overview");
   const [rulesTargetId, setRulesTargetId] = useState<string | null>(null);
   const [profilesTab, setProfilesTab] = useState<"profiles" | "nodes" | "groups">("profiles");
+  const [instances, setInstances] = useState<InstanceConfig[]>([]);
+  const [instanceId, setInstanceId] = useState<string>(
+    () => localStorage.getItem("cvw_instance") || "default"
+  );
   const [core, setCore] = useState<CoreStatus | null>(null);
   const [settings, setSettings] = useState<AppSettings | null>(null);
   const [dark, setDark] = useState(
@@ -28,6 +33,10 @@ export const App: React.FC = () => {
     document.documentElement.classList.toggle("dark", dark);
     localStorage.setItem("cvw_theme", dark ? "dark" : "light");
   }, [dark]);
+
+  useEffect(() => {
+    localStorage.setItem("cvw_instance", instanceId);
+  }, [instanceId]);
 
   useEffect(() => {
     const onUnauth = () => setAuthenticated(false);
@@ -42,9 +51,24 @@ export const App: React.FC = () => {
     return () => window.removeEventListener("cvw:unauthorized", onUnauth);
   }, []);
 
-  const refreshCore = () => {
-    api.coreStatus().then(setCore).catch(() => {});
+  const refreshInstances = () => {
+    api
+      .listInstances()
+      .then((list) => {
+        setInstances(list);
+        if (list.length > 0 && !list.some((i) => i.id === instanceId)) {
+          setInstanceId("default");
+        }
+      })
+      .catch(() => {});
   };
+
+  const refreshCore = (targetId?: string) => {
+    const id = targetId || instanceId;
+    api.coreStatus(id).then(setCore).catch(() => {});
+    refreshInstances();
+  };
+
   const refreshSettings = () => {
     api
       .getSettings()
@@ -58,11 +82,11 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     if (!authenticated) return;
-    refreshCore();
+    refreshCore(instanceId);
     refreshSettings();
-    const timer = setInterval(refreshCore, 8000);
+    const timer = setInterval(() => refreshCore(instanceId), 8000);
     return () => clearInterval(timer);
-  }, [authenticated]);
+  }, [authenticated, instanceId]);
 
   if (!authChecked) {
     return (
@@ -88,6 +112,12 @@ export const App: React.FC = () => {
       page={page}
       onNavigate={setPage}
       core={core}
+      instances={instances}
+      currentInstanceId={instanceId}
+      onSelectInstance={(id) => {
+        setInstanceId(id);
+        refreshCore(id);
+      }}
       username={username}
       lang={settings?.language || "zh"}
       dark={dark}
@@ -99,14 +129,16 @@ export const App: React.FC = () => {
     >
       {page === "overview" && (
         <OverviewPage
+          instanceId={instanceId}
           core={core}
           settings={settings}
-          onRefreshCore={refreshCore}
+          onRefreshCore={() => refreshCore(instanceId)}
           onRefreshSettings={refreshSettings}
         />
       )}
       {page === "proxies" && (
         <ProxiesPage
+          instanceId={instanceId}
           onManageGroups={() => {
             setProfilesTab("groups");
             setPage("profiles");
@@ -116,27 +148,38 @@ export const App: React.FC = () => {
       {page === "profiles" && (
         <ProfilesPage
           initialTab={profilesTab}
-          onCoreChanged={refreshCore}
+          onCoreChanged={() => refreshCore(instanceId)}
           onOpenRules={(profileId) => {
             setRulesTargetId(profileId);
             setPage("rules");
           }}
         />
       )}
-      {page === "connections" && <ConnectionsPage />}
-      {page === "rules" && (
-        <RulesPage
-          initialProfileId={rulesTargetId}
-          onCoreChanged={refreshCore}
+      {page === "instances" && (
+        <InstancesPage
+          currentInstanceId={instanceId}
+          onSelectInstance={(id) => {
+            setInstanceId(id);
+            refreshCore(id);
+          }}
+          onChanged={() => refreshCore(instanceId)}
         />
       )}
-      {page === "logs" && <LogsPage />}
+      {page === "connections" && <ConnectionsPage instanceId={instanceId} />}
+      {page === "rules" && (
+        <RulesPage
+          instanceId={instanceId}
+          initialProfileId={rulesTargetId}
+          onCoreChanged={() => refreshCore(instanceId)}
+        />
+      )}
+      {page === "logs" && <LogsPage instanceId={instanceId} />}
       {page === "settings" && (
         <SettingsPage
           settings={settings}
           core={core}
           onSaved={(s) => setSettings(s)}
-          onRefreshCore={refreshCore}
+          onRefreshCore={() => refreshCore(instanceId)}
         />
       )}
     </Layout>

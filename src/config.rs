@@ -380,6 +380,127 @@ impl Default for CustomGroupConfig {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum EngineType {
+    Mihomo,
+    SingBox,
+}
+
+impl Default for EngineType {
+    fn default() -> Self {
+        EngineType::Mihomo
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct KernelEntry {
+    pub id: String,
+    pub name: String,
+    pub engine: EngineType,
+    pub version: String,
+    pub source: String, // bootstrap | github | upload
+    pub path: String,
+    pub size_bytes: u64,
+    pub created_at: i64,
+}
+
+impl Default for KernelEntry {
+    fn default() -> Self {
+        Self {
+            id: Uuid::new_v4().to_string(),
+            name: String::new(),
+            engine: EngineType::Mihomo,
+            version: String::new(),
+            source: "bootstrap".to_string(),
+            path: String::new(),
+            size_bytes: 0,
+            created_at: now_ts(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PortBinding {
+    pub id: String,
+    pub name: String,
+    pub enabled: bool,
+    pub protocol: String, // mixed | http | socks
+    pub port: u16,
+    pub target: String,   // proxy group name or single node name
+    pub mode: String,     // strict | keep_direct
+    pub username: String,
+    pub password: String,
+}
+
+impl Default for PortBinding {
+    fn default() -> Self {
+        Self {
+            id: Uuid::new_v4().to_string(),
+            name: String::new(),
+            enabled: true,
+            protocol: "mixed".to_string(),
+            port: 0,
+            target: String::new(),
+            mode: "keep_direct".to_string(),
+            username: String::new(),
+            password: String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct InstanceConfig {
+    pub id: String,
+    pub name: String,
+    pub engine: EngineType,
+    pub kernel_id: Option<String>,
+    pub active_profile_id: Option<String>,
+    pub controller_port: u16,
+    pub controller_secret: String,
+    pub mixed_port: u16,
+    pub socks_port: u16,
+    pub socks_enabled: bool,
+    pub http_port: u16,
+    pub http_enabled: bool,
+    pub redir_port: u16,
+    pub redir_enabled: bool,
+    pub allow_lan: bool,
+    pub auto_start: bool,
+    pub port_bindings: Vec<PortBinding>,
+    pub tun: TunSettings,
+    pub last_warnings: Vec<String>,
+}
+
+impl Default for InstanceConfig {
+    fn default() -> Self {
+        Self {
+            id: Uuid::new_v4().to_string(),
+            name: "New Instance".to_string(),
+            engine: EngineType::Mihomo,
+            kernel_id: None,
+            active_profile_id: None,
+            controller_port: 19098,
+            controller_secret: format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple()),
+            mixed_port: 17900,
+            socks_port: 0,
+            socks_enabled: false,
+            http_port: 0,
+            http_enabled: false,
+            redir_port: 0,
+            redir_enabled: false,
+            allow_lan: true,
+            auto_start: true,
+            port_bindings: Vec::new(),
+            tun: TunSettings::default(),
+            last_warnings: Vec::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct StoreData {
@@ -389,6 +510,8 @@ pub struct StoreData {
     pub manual_nodes: Vec<ManualNode>,
     pub rule_providers: Vec<RuleProviderItem>,
     pub custom_groups: Vec<CustomGroupConfig>,
+    pub kernels: Vec<KernelEntry>,
+    pub instances: Vec<InstanceConfig>,
     pub global_enhancements: EnhancementSet,
 }
 
@@ -401,6 +524,8 @@ impl Default for StoreData {
             manual_nodes: Vec::new(),
             rule_providers: Vec::new(),
             custom_groups: Vec::new(),
+            kernels: Vec::new(),
+            instances: Vec::new(),
             global_enhancements: EnhancementSet::with_defaults(),
         }
     }
@@ -472,6 +597,30 @@ impl DataPaths {
 
     pub fn mihomo_home(&self) -> PathBuf {
         self.root.join("mihomo")
+    }
+
+    pub fn kernels_dir(&self) -> PathBuf {
+        self.root.parent().unwrap_or(&self.root).join("kernels")
+    }
+
+    pub fn instances_dir(&self) -> PathBuf {
+        self.root.join("instances")
+    }
+
+    pub fn instance_home(&self, instance_id: &str) -> PathBuf {
+        if instance_id == "default" {
+            self.mihomo_home()
+        } else {
+            self.instances_dir().join(instance_id)
+        }
+    }
+
+    pub fn instance_config_path(&self, instance_id: &str, engine: &EngineType) -> PathBuf {
+        let fname = match engine {
+            EngineType::Mihomo => "config.yaml",
+            EngineType::SingBox => "config.json",
+        };
+        self.instance_home(instance_id).join(fname)
     }
 
     pub fn active_config(&self) -> PathBuf {

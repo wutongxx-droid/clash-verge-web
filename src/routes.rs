@@ -4,16 +4,22 @@ use crate::auth::{
 };
 use crate::backup::{export_full_backup, import_clash_verge_dir, import_clash_verge_zip, import_full_backup};
 use crate::config::{
-    AppSettings, CollectionConfig, CustomGroupConfig, EnhancementSet, ManualNode, ProfileMeta,
-    ProfileType, RuleProviderItem,
+    AppSettings, CollectionConfig, CustomGroupConfig, EngineType, EnhancementSet, InstanceConfig,
+    ManualNode, ProfileMeta, ProfileType, RuleProviderItem,
+};
+use crate::kernels::{
+    delete_kernel, detect_engine_from_binary, download_and_install_kernel, fetch_available_releases,
+    install_kernel_bytes,
 };
 use crate::mihomo::{
-    check_latest_mihomo_release, core_status, rollback_mihomo_binary, start_core, stop_core,
-    update_mihomo_binary,
+    check_latest_mihomo_release, instance_status, rollback_mihomo_binary, start_instance_process,
+    stop_instance, update_mihomo_binary,
 };
 use crate::profiles::{
-    activate_profile, apply_rule_template, compose_profile_yaml, count_proxies, get_rules_detail,
-    parse_manual_node_fields, reapply_active_profile, refresh_profile, set_profile_match_group,
+    activate_profile, apply_instance, apply_rule_template, check_port_conflicts,
+    compose_profile_yaml, count_proxies, get_rules_detail, parse_manual_node_fields,
+    reapply_active_profile, reapply_all_running_instances, reapply_running_instances_for_profile,
+    refresh_profile, set_profile_match_group,
 };
 use crate::rules_engine::{
     builtin_custom_group_presets, builtin_rule_provider_presets, extract_proxy_names,
@@ -54,7 +60,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/auth/password", post(auth_change_password))
         .route("/auth/sessions", get(auth_list_sessions))
         .route("/auth/sessions/:id", delete(auth_revoke_session))
-        // Core
+        // Core (supports ?instance=<id>)
         .route("/core/status", get(get_core_status))
         .route("/core/start", post(post_core_start))
         .route("/core/stop", post(post_core_stop))
@@ -62,6 +68,22 @@ pub fn build_router(state: AppState) -> Router {
         .route("/core/check-update", get(get_core_check_update))
         .route("/core/update", post(post_core_update))
         .route("/core/rollback", post(post_core_rollback))
+        // Kernel library
+        .route("/kernels", get(list_kernels))
+        .route("/kernels/releases", get(get_kernel_releases))
+        .route("/kernels/download", post(post_kernel_download))
+        .route("/kernels/upload", post(post_kernel_upload))
+        .route("/kernels/:id", delete(delete_kernel_route))
+        // Multi-instance runtime & port bindings
+        .route("/instances", get(list_instances).post(create_instance))
+        .route("/instances/check-ports", post(post_check_instance_ports))
+        .route(
+            "/instances/:id",
+            put(update_instance).delete(delete_instance_route),
+        )
+        .route("/instances/:id/start", post(post_instance_start))
+        .route("/instances/:id/stop", post(post_instance_stop))
+        .route("/instances/:id/restart", post(post_instance_restart))
         // Settings
         .route("/settings", get(get_settings).put(put_settings))
         // Profiles
@@ -316,30 +338,397 @@ async fn auth_revoke_session(
     Json(serde_json::json!({ "ok": true })).into_response()
 }
 
-// --- Core ---
+// --- Core (instance-aware) ---
 
-async fn get_core_status(State(state): State<AppState>) -> impl IntoResponse {
-    Json(core_status(&state).await)
+#[derive(Deserialize)]
+struct InstanceQuery {
+    instance: Option<String>,
 }
 
-async fn post_core_start(State(state): State<AppState>) -> Response {
-    match start_core(&state).await {
-        Ok(st) => Json(st).into_response(),
+fn norm_inst(opt: Option<String>) -> String {
+    opt.map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "default".to_string())
+}
+
+async fn get_core_status(
+    State(state): State<AppState>,
+    axum::extract::Query(q): axum::extract::Query<InstanceQuery>,
+) -> impl IntoResponse {
+    Json(instance_status(&state, &norm_inst(q.instance)).await)
+}
+
+async fn post_core_start(
+    State(state): State<AppState>,
+    axum::extract::Query(q): axum::extract::Query<InstanceQuery>,
+) -> Response {
+    let iid = norm_inst(q.instance);
+    match apply_instance(&state, &iid).await {
+        Ok(_) => Json(instance_status(&state, &iid).await).into_response(),
+        Err(_) => match start_instance_process(&state, &iid).await {
+            Ok(st) => Json(st).into_response(),
+            Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+        },
+    }
+}
+
+async fn post_core_stop(
+    State(state): State<AppState>,
+    axum::extract::Query(q): axum::extract::Query<InstanceQuery>,
+) -> Response {
+    let iid = norm_inst(q.instance);
+    match stop_instance(&state, &iid).await {
+        Ok(_) => Json(instance_status(&state, &iid).await).into_response(),
         Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
 }
 
-async fn post_core_stop(State(state): State<AppState>) -> Response {
-    match stop_core(&state).await {
-        Ok(_) => Json(core_status(&state).await).into_response(),
+async fn post_core_restart(
+    State(state): State<AppState>,
+    axum::extract::Query(q): axum::extract::Query<InstanceQuery>,
+) -> Response {
+    let iid = norm_inst(q.instance);
+    match apply_instance(&state, &iid).await {
+        Ok(_) => Json(instance_status(&state, &iid).await).into_response(),
         Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
 }
 
-async fn post_core_restart(State(state): State<AppState>) -> Response {
-    match reapply_active_profile(&state).await {
-        Ok(_) => Json(core_status(&state).await).into_response(),
+// --- Kernel Library ---
+
+async fn list_kernels(State(state): State<AppState>) -> impl IntoResponse {
+    let store = state.store.read().await;
+    let items: Vec<_> = store
+        .kernels
+        .iter()
+        .map(|k| {
+            let used_by: Vec<_> = store
+                .instances
+                .iter()
+                .filter(|i| i.kernel_id.as_deref() == Some(k.id.as_str()))
+                .map(|i| i.name.clone())
+                .collect();
+            serde_json::json!({
+                "id": k.id,
+                "name": k.name,
+                "engine": k.engine,
+                "version": k.version,
+                "source": k.source,
+                "size_bytes": k.size_bytes,
+                "created_at": k.created_at,
+                "used_by": used_by,
+            })
+        })
+        .collect();
+    Json(items)
+}
+
+#[derive(Deserialize)]
+struct ReleasesQuery {
+    engine: String,
+}
+
+async fn get_kernel_releases(
+    State(state): State<AppState>,
+    axum::extract::Query(q): axum::extract::Query<ReleasesQuery>,
+) -> Response {
+    let engine = match q.engine.as_str() {
+        "sing-box" | "singbox" => EngineType::SingBox,
+        _ => EngineType::Mihomo,
+    };
+    match fetch_available_releases(&state, &engine).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => err_resp(StatusCode::BAD_GATEWAY, format!("获取版本列表失败: {}", e)),
+    }
+}
+
+#[derive(Deserialize)]
+struct DownloadKernelReq {
+    engine: EngineType,
+    name: Option<String>,
+    download_url: String,
+}
+
+async fn post_kernel_download(
+    State(state): State<AppState>,
+    Json(req): Json<DownloadKernelReq>,
+) -> Response {
+    if req.download_url.trim().is_empty() {
+        return err_resp(StatusCode::BAD_REQUEST, "download_url 不能为空");
+    }
+    match download_and_install_kernel(
+        &state,
+        req.engine,
+        req.name.unwrap_or_default(),
+        req.download_url.trim(),
+    )
+    .await
+    {
+        Ok(entry) => Json(entry).into_response(),
+        Err(e) => err_resp(StatusCode::BAD_GATEWAY, format!("下载安装失败: {}", e)),
+    }
+}
+
+async fn post_kernel_upload(State(state): State<AppState>, mut mp: Multipart) -> Response {
+    let mut name = String::new();
+    let mut engine_override: Option<EngineType> = None;
+    let mut file_bytes: Option<Vec<u8>> = None;
+
+    while let Ok(Some(field)) = mp.next_field().await {
+        let fname = field.name().unwrap_or("").to_string();
+        match fname.as_str() {
+            "name" => {
+                if let Ok(t) = field.text().await {
+                    name = t;
+                }
+            }
+            "engine" => {
+                if let Ok(t) = field.text().await {
+                    engine_override = match t.trim() {
+                        "mihomo" => Some(EngineType::Mihomo),
+                        "sing-box" | "singbox" => Some(EngineType::SingBox),
+                        _ => None,
+                    };
+                }
+            }
+            "file" => {
+                if let Ok(b) = field.bytes().await {
+                    file_bytes = Some(b.to_vec());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let Some(bytes) = file_bytes else {
+        return err_resp(StatusCode::BAD_REQUEST, "请上传内核二进制文件");
+    };
+    let engine = if let Some(e) = engine_override {
+        e
+    } else {
+        // Auto-detect engine using a temporary file
+        let tmp = state
+            .paths
+            .root
+            .join(format!("probe-{}", Uuid::new_v4().simple()));
+        if std::fs::write(&tmp, &bytes).is_err() {
+            return err_resp(StatusCode::INTERNAL_SERVER_ERROR, "写入临时文件失败");
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755));
+        }
+        let detected = detect_engine_from_binary(&tmp);
+        let _ = std::fs::remove_file(&tmp);
+        match detected {
+            Some((e, _)) => e,
+            None => {
+                return err_resp(
+                    StatusCode::BAD_REQUEST,
+                    "无法识别内核类型，请手动选择 mihomo 或 sing-box",
+                )
+            }
+        }
+    };
+
+    match install_kernel_bytes(&state, engine, name, "upload", &bytes).await {
+        Ok(entry) => Json(entry).into_response(),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+async fn delete_kernel_route(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    match delete_kernel(&state, &id).await {
+        Ok(_) => Json(serde_json::json!({ "ok": true })).into_response(),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+// --- Multi-Instance Management ---
+
+fn instance_public_json(
+    inst: &InstanceConfig,
+    status: &crate::mihomo::CoreStatus,
+    profile_name: Option<String>,
+    kernel_name: Option<String>,
+) -> serde_json::Value {
+    let mut v = serde_json::to_value(inst).unwrap_or_default();
+    if let Some(m) = v.as_object_mut() {
+        m.remove("controller_secret");
+        m.insert("status".to_string(), serde_json::to_value(status).unwrap_or_default());
+        m.insert("profile_name".to_string(), serde_json::json!(profile_name));
+        m.insert("kernel_name".to_string(), serde_json::json!(kernel_name));
+    }
+    v
+}
+
+async fn list_instances(State(state): State<AppState>) -> impl IntoResponse {
+    let (instances, profiles, kernels) = {
+        let s = state.store.read().await;
+        (s.instances.clone(), s.profiles.clone(), s.kernels.clone())
+    };
+    let mut out = Vec::with_capacity(instances.len());
+    for inst in instances {
+        let status = instance_status(&state, &inst.id).await;
+        let pname = inst
+            .active_profile_id
+            .as_deref()
+            .and_then(|pid| profiles.iter().find(|p| p.id == pid).map(|p| p.name.clone()));
+        let kname = inst
+            .kernel_id
+            .as_deref()
+            .and_then(|kid| kernels.iter().find(|k| k.id == kid).map(|k| k.name.clone()));
+        out.push(instance_public_json(&inst, &status, pname, kname));
+    }
+    Json(out)
+}
+
+async fn post_check_instance_ports(
+    State(state): State<AppState>,
+    Json(candidate): Json<InstanceConfig>,
+) -> impl IntoResponse {
+    let store = state.store.read().await;
+    let conflicts = check_port_conflicts(&store, &candidate);
+    Json(serde_json::json!({
+        "ok": conflicts.is_empty(),
+        "conflicts": conflicts,
+    }))
+}
+
+async fn create_instance(
+    State(state): State<AppState>,
+    Json(mut req): Json<InstanceConfig>,
+) -> Response {
+    req.name = req.name.trim().to_string();
+    if req.name.is_empty() {
+        return err_resp(StatusCode::BAD_REQUEST, "实例名称不能为空");
+    }
+    req.id = format!("inst-{}", &Uuid::new_v4().simple().to_string()[..8]);
+    if req.controller_secret.is_empty() {
+        req.controller_secret =
+            format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+    }
+    if req.controller_port == 0 || req.mixed_port == 0 {
+        return err_resp(StatusCode::BAD_REQUEST, "控制端口和主 Mixed 端口不能为 0");
+    }
+
+    let auto_start = req.auto_start;
+    {
+        let mut store = state.store.write().await;
+        let conflicts = check_port_conflicts(&store, &req);
+        if !conflicts.is_empty() {
+            return err_resp(StatusCode::BAD_REQUEST, conflicts.join("；"));
+        }
+        store.instances.push(req.clone());
+        if let Err(e) = state.paths.save_store(&store) {
+            return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e);
+        }
+    }
+
+    let mut start_err = None;
+    if auto_start {
+        if let Err(e) = apply_instance(&state, &req.id).await {
+            start_err = Some(e.to_string());
+        }
+    }
+    let status = instance_status(&state, &req.id).await;
+    let mut v = instance_public_json(&req, &status, None, None);
+    if let Some(err) = start_err {
+        v["start_error"] = serde_json::json!(err);
+    }
+    Json(v).into_response()
+}
+
+async fn update_instance(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(mut incoming): Json<InstanceConfig>,
+) -> Response {
+    incoming.id = id.clone();
+    incoming.name = incoming.name.trim().to_string();
+    if incoming.name.is_empty() {
+        return err_resp(StatusCode::BAD_REQUEST, "实例名称不能为空");
+    }
+
+    let was_running = instance_status(&state, &id).await.running;
+    {
+        let mut store = state.store.write().await;
+        let Some(idx) = store.instances.iter().position(|i| i.id == id) else {
+            return err_resp(StatusCode::NOT_FOUND, "instance not found");
+        };
+        incoming.controller_secret = store.instances[idx].controller_secret.clone();
+        incoming.last_warnings = store.instances[idx].last_warnings.clone();
+        let conflicts = check_port_conflicts(&store, &incoming);
+        if !conflicts.is_empty() {
+            return err_resp(StatusCode::BAD_REQUEST, conflicts.join("；"));
+        }
+        store.instances[idx] = incoming.clone();
+        if id == "default" {
+            store.settings.controller_port = incoming.controller_port;
+            store.settings.mixed_port = incoming.mixed_port;
+            store.settings.socks_port = incoming.socks_port;
+            store.settings.socks_enabled = incoming.socks_enabled;
+            store.settings.http_port = incoming.http_port;
+            store.settings.http_enabled = incoming.http_enabled;
+            store.settings.redir_port = incoming.redir_port;
+            store.settings.redir_enabled = incoming.redir_enabled;
+            store.settings.allow_lan = incoming.allow_lan;
+            store.settings.tun = incoming.tun.clone();
+            if incoming.active_profile_id.is_some() {
+                store.active_profile_id = incoming.active_profile_id.clone();
+            }
+        }
+        if let Err(e) = state.paths.save_store(&store) {
+            return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e);
+        }
+    }
+
+    if was_running {
+        if let Err(e) = apply_instance(&state, &id).await {
+            return err_resp(StatusCode::BAD_REQUEST, format!("配置校验/应用失败: {}", e));
+        }
+    }
+    let status = instance_status(&state, &id).await;
+    Json(instance_public_json(&incoming, &status, None, None)).into_response()
+}
+
+async fn delete_instance_route(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    if id == "default" {
+        return err_resp(StatusCode::BAD_REQUEST, "不能删除主实例 default");
+    }
+    let _ = stop_instance(&state, &id).await;
+    state.instances.lock().await.remove(&id);
+    {
+        let mut store = state.store.write().await;
+        store.instances.retain(|i| i.id != id);
+        if let Err(e) = state.paths.save_store(&store) {
+            return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e);
+        }
+    }
+    let _ = std::fs::remove_dir_all(state.paths.instance_home(&id));
+    Json(serde_json::json!({ "ok": true })).into_response()
+}
+
+async fn post_instance_start(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    match apply_instance(&state, &id).await {
+        Ok(_) => Json(instance_status(&state, &id).await).into_response(),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+async fn post_instance_stop(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    match stop_instance(&state, &id).await {
+        Ok(_) => Json(instance_status(&state, &id).await).into_response(),
         Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn post_instance_restart(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    let _ = stop_instance(&state, &id).await;
+    match apply_instance(&state, &id).await {
+        Ok(_) => Json(instance_status(&state, &id).await).into_response(),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
     }
 }
 
@@ -397,6 +786,19 @@ async fn put_settings(
         incoming.controller_secret = store.settings.controller_secret.clone();
         incoming.web_bind = store.settings.web_bind.clone();
         incoming.web_port = store.settings.web_port;
+        // Mirror core settings to default instance
+        if let Some(def) = store.instances.iter_mut().find(|i| i.id == "default") {
+            def.controller_port = incoming.controller_port;
+            def.mixed_port = incoming.mixed_port;
+            def.socks_port = incoming.socks_port;
+            def.socks_enabled = incoming.socks_enabled;
+            def.http_port = incoming.http_port;
+            def.http_enabled = incoming.http_enabled;
+            def.redir_port = incoming.redir_port;
+            def.redir_enabled = incoming.redir_enabled;
+            def.allow_lan = incoming.allow_lan;
+            def.tun = incoming.tun.clone();
+        }
         store.settings = incoming;
         if let Err(e) = state.paths.save_store(&store) {
             return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e);
@@ -613,6 +1015,7 @@ async fn update_profile(
             return err_resp(StatusCode::BAD_REQUEST, format!("应用失败: {}", e));
         }
     }
+    reapply_running_instances_for_profile(&state, &id).await;
     Json(updated).into_response()
 }
 
@@ -673,6 +1076,7 @@ async fn put_profile_enhancements(
             return err_resp(StatusCode::BAD_REQUEST, format!("覆写校验失败，已回滚: {}", e));
         }
     }
+    reapply_running_instances_for_profile(&state, &id).await;
     Json(serde_json::json!({ "ok": true })).into_response()
 }
 
@@ -699,6 +1103,7 @@ async fn put_global_enhancements(
         let _ = state.paths.save_store(&store);
         return err_resp(StatusCode::BAD_REQUEST, format!("全局覆写校验失败，已回滚: {}", e));
     }
+    reapply_all_running_instances(&state).await;
     Json(serde_json::json!({ "ok": true })).into_response()
 }
 
@@ -1003,6 +1408,7 @@ async fn create_custom_group(
     if let Err(e) = reapply_active_profile(&state).await {
         return err_resp(StatusCode::BAD_REQUEST, format!("应用失败: {}", e));
     }
+    reapply_all_running_instances(&state).await;
     Json(group).into_response()
 }
 
@@ -1042,6 +1448,7 @@ async fn update_custom_group(
     if let Err(e) = reapply_active_profile(&state).await {
         return err_resp(StatusCode::BAD_REQUEST, format!("应用失败: {}", e));
     }
+    reapply_all_running_instances(&state).await;
     Json(updated).into_response()
 }
 
@@ -1057,6 +1464,7 @@ async fn delete_custom_group(
         }
     }
     let _ = reapply_active_profile(&state).await;
+    reapply_all_running_instances(&state).await;
     Json(serde_json::json!({ "ok": true })).into_response()
 }
 
@@ -1256,11 +1664,12 @@ async fn post_import_cv_dir(
     }
 }
 
-// --- Telemetry & Logs History ---
+// --- Telemetry & Logs History (instance-aware) ---
 
 #[derive(Deserialize)]
 struct TrafficQuery {
     window: Option<String>,
+    instance: Option<String>,
 }
 
 async fn get_telemetry_traffic(
@@ -1268,13 +1677,16 @@ async fn get_telemetry_traffic(
     axum::extract::Query(q): axum::extract::Query<TrafficQuery>,
 ) -> impl IntoResponse {
     let win = q.window.unwrap_or_else(|| "5m".to_string());
+    let iid = norm_inst(q.instance);
     let now = crate::config::now_ts();
-    let ws_connected = state.telemetry.live.read().await.ws_connected;
+    let ws_connected = state.telemetry.get_live(&iid).await.ws_connected;
     let tel = state.telemetry.clone();
     let w_clone = win.clone();
-    let points = tokio::task::spawn_blocking(move || tel.query_traffic(&w_clone, now))
-        .await
-        .unwrap_or_default();
+    let iid_clone = iid.clone();
+    let points =
+        tokio::task::spawn_blocking(move || tel.query_traffic(&iid_clone, &w_clone, now))
+            .await
+            .unwrap_or_default();
 
     let peak_up = points.iter().map(|p| p.up).max().unwrap_or(0);
     let peak_down = points.iter().map(|p| p.down).max().unwrap_or(0);
@@ -1289,6 +1701,7 @@ async fn get_telemetry_traffic(
         points.iter().map(|p| p.down).sum::<u64>() / (points.len() as u64)
     };
     Json(serde_json::json!({
+        "instance_id": iid,
         "window": win,
         "points": points,
         "peak_up": peak_up,
@@ -1299,10 +1712,15 @@ async fn get_telemetry_traffic(
     }))
 }
 
-async fn get_telemetry_summary(State(state): State<AppState>) -> impl IntoResponse {
+async fn get_telemetry_summary(
+    State(state): State<AppState>,
+    axum::extract::Query(q): axum::extract::Query<InstanceQuery>,
+) -> impl IntoResponse {
+    let iid = norm_inst(q.instance);
     let today_key = chrono::Local::now().format("%Y-%m-%d").to_string();
     let tel = state.telemetry.clone();
-    let daily = tokio::task::spawn_blocking(move || tel.query_daily())
+    let iid_clone = iid.clone();
+    let daily = tokio::task::spawn_blocking(move || tel.query_daily(&iid_clone))
         .await
         .unwrap_or_default();
     let today = daily
@@ -1314,8 +1732,9 @@ async fn get_telemetry_summary(State(state): State<AppState>) -> impl IntoRespon
             up: 0,
             down: 0,
         });
-    let live = state.telemetry.live.read().await;
+    let live = state.telemetry.get_live(&iid).await;
     Json(serde_json::json!({
+        "instance_id": iid,
         "current_up": live.current_up,
         "current_down": live.current_down,
         "today": today,
@@ -1337,6 +1756,7 @@ struct LogsQuery {
     level: Option<String>,
     q: Option<String>,
     limit: Option<usize>,
+    instance: Option<String>,
 }
 
 fn read_process_log_tail(path: &std::path::Path, limit: usize) -> Vec<crate::telemetry::LogRecord> {
@@ -1366,17 +1786,36 @@ fn read_process_log_tail(path: &std::path::Path, limit: usize) -> Vec<crate::tel
     out
 }
 
+async fn instance_process_log_path(state: &AppState, iid: &str) -> std::path::PathBuf {
+    let engine = state
+        .store
+        .read()
+        .await
+        .instances
+        .iter()
+        .find(|i| i.id == iid)
+        .map(|i| i.engine.clone())
+        .unwrap_or(EngineType::Mihomo);
+    let fname = match engine {
+        EngineType::Mihomo => "mihomo-process.log",
+        EngineType::SingBox => "singbox-process.log",
+    };
+    state.paths.instance_home(iid).join(fname)
+}
+
 async fn get_logs_history(
     State(state): State<AppState>,
     axum::extract::Query(q): axum::extract::Query<LogsQuery>,
 ) -> impl IntoResponse {
     let source = q.source.unwrap_or_else(|| "mihomo".to_string());
+    let iid = norm_inst(q.instance);
     let limit = q.limit.unwrap_or(500).min(2000);
     let level_filter = q.level.unwrap_or_else(|| "all".to_string());
     let keyword = q.q.unwrap_or_default();
 
     if source == "process" {
-        let records = read_process_log_tail(&state.paths.mihomo_home().join("mihomo-process.log"), 2000);
+        let lp = instance_process_log_path(&state, &iid).await;
+        let records = read_process_log_tail(&lp, 2000);
         let mut counts = serde_json::json!({
             "debug": 0,
             "info": 0,
@@ -1398,6 +1837,7 @@ async fn get_logs_history(
             .take(limit)
             .collect();
         return Json(serde_json::json!({
+            "instance_id": iid,
             "source": source,
             "counts": counts,
             "logs": filtered,
@@ -1405,8 +1845,9 @@ async fn get_logs_history(
     }
 
     let tel = state.telemetry.clone();
+    let iid_clone = iid.clone();
     let (counts, logs) = tokio::task::spawn_blocking(move || {
-        tel.query_logs(&level_filter, &keyword, limit)
+        tel.query_logs(&iid_clone, &level_filter, &keyword, limit)
     })
     .await
     .unwrap_or_else(|_| {
@@ -1423,6 +1864,7 @@ async fn get_logs_history(
     });
 
     Json(serde_json::json!({
+        "instance_id": iid,
         "source": source,
         "counts": counts,
         "logs": logs,
@@ -1432,6 +1874,7 @@ async fn get_logs_history(
 #[derive(Deserialize)]
 struct LogSourceQuery {
     source: Option<String>,
+    instance: Option<String>,
 }
 
 async fn delete_logs_clear(
@@ -1439,11 +1882,12 @@ async fn delete_logs_clear(
     axum::extract::Query(q): axum::extract::Query<LogSourceQuery>,
 ) -> impl IntoResponse {
     let source = q.source.unwrap_or_else(|| "mihomo".to_string());
+    let iid = norm_inst(q.instance);
     if source == "process" {
-        let p = state.paths.mihomo_home().join("mihomo-process.log");
+        let p = instance_process_log_path(&state, &iid).await;
         let _ = std::fs::write(p, b"");
     } else {
-        state.telemetry.clear_logs();
+        state.telemetry.clear_logs(&iid);
     }
     Json(serde_json::json!({ "ok": true }))
 }
@@ -1453,12 +1897,14 @@ async fn get_logs_download(
     axum::extract::Query(q): axum::extract::Query<LogSourceQuery>,
 ) -> Response {
     let source = q.source.unwrap_or_else(|| "mihomo".to_string());
+    let iid = norm_inst(q.instance);
     let text = if source == "process" {
-        std::fs::read_to_string(state.paths.mihomo_home().join("mihomo-process.log"))
-            .unwrap_or_default()
+        let p = instance_process_log_path(&state, &iid).await;
+        std::fs::read_to_string(p).unwrap_or_default()
     } else {
         let tel = state.telemetry.clone();
-        tokio::task::spawn_blocking(move || tel.export_logs_text())
+        let iid_clone = iid.clone();
+        tokio::task::spawn_blocking(move || tel.export_logs_text(&iid_clone))
             .await
             .unwrap_or_default()
     };
@@ -1467,7 +1913,7 @@ async fn get_logs_download(
         .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
         .header(
             header::CONTENT_DISPOSITION,
-            format!("attachment; filename=\"clash-verge-web-{}.log\"", source),
+            format!("attachment; filename=\"clash-verge-web-{}-{}.log\"", iid, source),
         )
         .body(axum::body::Body::from(text))
         .unwrap()

@@ -26,6 +26,7 @@ import type {
 } from "../types";
 
 interface Props {
+  instanceId: string;
   core: CoreStatus | null;
   settings: AppSettings | null;
   onRefreshCore: () => void;
@@ -59,6 +60,7 @@ function formatAxisTime(ts: number, win: TimeWindow): string {
 }
 
 export const OverviewPage: React.FC<Props> = ({
+  instanceId,
   core,
   settings,
   onRefreshCore,
@@ -78,8 +80,8 @@ export const OverviewPage: React.FC<Props> = ({
   const loadTelemetry = async (targetWin: TimeWindow) => {
     try {
       const [tr, sum] = await Promise.all([
-        api.getTelemetryTraffic(targetWin),
-        api.getTelemetrySummary(),
+        api.getTelemetryTraffic(targetWin, instanceId),
+        api.getTelemetrySummary(instanceId),
       ]);
       setPoints(tr.points || []);
       setPeaks({
@@ -101,23 +103,27 @@ export const OverviewPage: React.FC<Props> = ({
         setActiveProfile(p);
       })
       .catch(() => {});
-  }, [core?.running]);
+  }, [core?.running, instanceId]);
 
   useEffect(() => {
     loadTelemetry(win);
     const interval = win === "1m" || win === "5m" || win === "15m" ? 2000 : 10000;
     const timer = setInterval(() => loadTelemetry(win), interval);
     return () => clearInterval(timer);
-  }, [win]);
+  }, [win, instanceId]);
 
   const setMode = async (mode: string) => {
     if (!settings) return;
     setBusy(true);
     try {
-      await api.clash("configs", {
-        method: "PATCH",
-        body: JSON.stringify({ mode }),
-      });
+      await api.clash(
+        "configs",
+        {
+          method: "PATCH",
+          body: JSON.stringify({ mode }),
+        },
+        instanceId
+      );
       await api.saveSettings({ ...settings, mode });
       onRefreshSettings();
     } catch (e: any) {
@@ -149,7 +155,7 @@ export const OverviewPage: React.FC<Props> = ({
     setBusy(true);
     setMsg("");
     try {
-      await api.coreRestart();
+      await api.coreRestart(instanceId);
       onRefreshCore();
       setMsg("内核已重启并重新应用配置");
     } catch (e: any) {
@@ -241,8 +247,8 @@ export const OverviewPage: React.FC<Props> = ({
             onClick={async () => {
               setBusy(true);
               try {
-                if (core?.running) await api.coreStop();
-                else await api.coreStart();
+                if (core?.running) await api.coreStop(instanceId);
+                else await api.coreStart(instanceId);
                 onRefreshCore();
               } catch (e: any) {
                 setMsg(e.message);
@@ -326,7 +332,7 @@ export const OverviewPage: React.FC<Props> = ({
           <div className="mt-1.5 text-xl font-bold tabular-nums">
             {summary?.conn_count ?? 0}{" "}
             <span className="text-xs font-normal text-slate-400">
-              · :{settings?.mixed_port ?? 17890}
+              · :{core?.mixed_port ?? settings?.mixed_port ?? 17890}
             </span>
           </div>
           <div className="mt-1 text-[11px] text-slate-400">

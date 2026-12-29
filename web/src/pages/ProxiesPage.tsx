@@ -3,9 +3,10 @@ import { RefreshCw, Zap, Search, ChevronDown, ChevronRight, SlidersHorizontal } 
 import { api, formatBytes, formatExpire } from "../api";
 import type { ClashProvider, ClashProxy } from "../types";
 
-export const ProxiesPage: React.FC<{ onManageGroups?: () => void }> = ({
-  onManageGroups,
-}) => {
+export const ProxiesPage: React.FC<{
+  instanceId: string;
+  onManageGroups?: () => void;
+}> = ({ instanceId, onManageGroups }) => {
   const [proxies, setProxies] = useState<Record<string, ClashProxy>>({});
   const [providers, setProviders] = useState<Record<string, ClashProvider>>({});
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
@@ -18,8 +19,18 @@ export const ProxiesPage: React.FC<{ onManageGroups?: () => void }> = ({
     setLoading(true);
     try {
       const [pRes, provRes] = await Promise.all([
-        api.clash<{ proxies: Record<string, ClashProxy> }>("proxies"),
-        api.clash<{ providers: Record<string, ClashProvider> }>("providers/proxies"),
+        api.clash<{ proxies: Record<string, ClashProxy> }>(
+          "proxies",
+          undefined,
+          instanceId
+        ),
+        api
+          .clash<{ providers: Record<string, ClashProvider> }>(
+            "providers/proxies",
+            undefined,
+            instanceId
+          )
+          .catch(() => ({ providers: {} })),
       ]);
       setProxies(pRes.proxies || {});
       setProviders(provRes.providers || {});
@@ -30,7 +41,7 @@ export const ProxiesPage: React.FC<{ onManageGroups?: () => void }> = ({
 
   useEffect(() => {
     load().catch(() => {});
-  }, []);
+  }, [instanceId]);
 
   const groups = useMemo(() => {
     const order = proxies.GLOBAL?.all || Object.keys(proxies);
@@ -71,10 +82,14 @@ export const ProxiesPage: React.FC<{ onManageGroups?: () => void }> = ({
   };
 
   const selectProxy = async (group: string, name: string) => {
-    await api.clash(`proxies/${encodeURIComponent(group)}`, {
-      method: "PUT",
-      body: JSON.stringify({ name }),
-    });
+    await api.clash(
+      `proxies/${encodeURIComponent(group)}`,
+      {
+        method: "PUT",
+        body: JSON.stringify({ name }),
+      },
+      instanceId
+    );
     setProxies((prev) => ({
       ...prev,
       [group]: { ...prev[group], now: name },
@@ -87,7 +102,9 @@ export const ProxiesPage: React.FC<{ onManageGroups?: () => void }> = ({
       await api.clash(
         `group/${encodeURIComponent(group)}/delay?url=${encodeURIComponent(
           "https://www.gstatic.com/generate_204"
-        )}&timeout=5000`
+        )}&timeout=5000`,
+        undefined,
+        instanceId
       );
       await load();
     } finally {
@@ -101,7 +118,9 @@ export const ProxiesPage: React.FC<{ onManageGroups?: () => void }> = ({
       const res = await api.clash<{ delay: number }>(
         `proxies/${encodeURIComponent(name)}/delay?url=${encodeURIComponent(
           "https://www.gstatic.com/generate_204"
-        )}&timeout=5000`
+        )}&timeout=5000`,
+        undefined,
+        instanceId
       );
       setProxies((prev) => ({
         ...prev,

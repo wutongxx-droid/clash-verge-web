@@ -48,7 +48,7 @@ function highlightText(text: string, query: string, useRegex: boolean): React.Re
   }
 }
 
-export const LogsPage: React.FC = () => {
+export const LogsPage: React.FC<{ instanceId: string }> = ({ instanceId }) => {
   const [source, setSource] = useState<"mihomo" | "process">("mihomo");
   const [logs, setLogs] = useState<LogRecord[]>([]);
   const [level, setLevel] = useState<LogLevel>("all");
@@ -75,6 +75,7 @@ export const LogsPage: React.FC = () => {
         source: src,
         level: "all",
         limit: 1000,
+        instance: instanceId,
       });
       setLogs(res.logs || []);
       pendingRef.current = [];
@@ -86,7 +87,7 @@ export const LogsPage: React.FC = () => {
 
   useEffect(() => {
     loadHistory(source).catch(() => {});
-  }, [source]);
+  }, [source, instanceId]);
 
   // Live WebSocket with auto-reconnect (only for mihomo live source)
   useEffect(() => {
@@ -100,7 +101,7 @@ export const LogsPage: React.FC = () => {
 
     const connect = () => {
       if (closed) return;
-      ws = new WebSocket(clashWsUrl("logs?level=debug"));
+      ws = new WebSocket(clashWsUrl("logs?level=debug", instanceId));
       ws.onopen = () => setWsState("connected");
       ws.onmessage = (ev) => {
         try {
@@ -134,7 +135,7 @@ export const LogsPage: React.FC = () => {
       if (retryTimer) clearTimeout(retryTimer);
       ws?.close();
     };
-  }, [source]);
+  }, [source, instanceId]);
 
   const counts = useMemo(() => {
     const c = { all: logs.length, debug: 0, info: 0, warning: 0, error: 0 };
@@ -179,7 +180,7 @@ export const LogsPage: React.FC = () => {
   };
 
   const clearAll = async () => {
-    await api.clearLogs(source);
+    await api.clearLogs(source, instanceId);
     setLogs([]);
     pendingRef.current = [];
     setBufferedCount(0);
@@ -310,7 +311,9 @@ export const LogsPage: React.FC = () => {
             )}
           </button>
           <a
-            href={`/api/logs/download?source=${source}`}
+            href={`/api/logs/download?source=${source}&instance=${encodeURIComponent(
+              instanceId
+            )}`}
             className="inline-flex items-center gap-1 rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium dark:border-slate-700 dark:bg-slate-900"
             title="下载 .log 文件"
           >

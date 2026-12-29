@@ -3,6 +3,7 @@ import {
   LayoutDashboard,
   Globe2,
   Layers,
+  Server,
   Activity,
   GitBranch,
   Terminal,
@@ -14,13 +15,16 @@ import {
   Moon,
   Sun,
 } from "lucide-react";
-import type { CoreStatus, PageId } from "../types";
+import type { CoreStatus, InstanceConfig, PageId } from "../types";
 import { t, type Lang } from "../i18n";
 
 interface LayoutProps {
   page: PageId;
   onNavigate: (p: PageId) => void;
   core: CoreStatus | null;
+  instances: InstanceConfig[];
+  currentInstanceId: string;
+  onSelectInstance: (id: string) => void;
   username: string;
   lang: Lang;
   dark: boolean;
@@ -33,6 +37,7 @@ const NAV_ITEMS: { id: PageId; icon: React.ComponentType<{ className?: string }>
   { id: "overview", icon: LayoutDashboard },
   { id: "proxies", icon: Globe2 },
   { id: "profiles", icon: Layers },
+  { id: "instances", icon: Server },
   { id: "connections", icon: Activity },
   { id: "rules", icon: GitBranch },
   { id: "logs", icon: Terminal },
@@ -43,6 +48,9 @@ export const Layout: React.FC<LayoutProps> = ({
   page,
   onNavigate,
   core,
+  instances,
+  currentInstanceId,
+  onSelectInstance,
   username,
   lang,
   dark,
@@ -73,6 +81,27 @@ export const Layout: React.FC<LayoutProps> = ({
           </div>
         </div>
       </div>
+
+      {/* Instance Switcher */}
+      {instances.length > 0 && (
+        <div className="px-3 pb-2">
+          <label className="mb-1 block px-1 text-[10px] font-medium text-slate-400">
+            当前控制实例
+          </label>
+          <select
+            value={currentInstanceId}
+            onChange={(e) => onSelectInstance(e.target.value)}
+            className="w-full rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs font-medium outline-none focus:border-indigo-500 dark:border-slate-700 dark:bg-slate-800/80"
+          >
+            {instances.map((inst) => (
+              <option key={inst.id} value={inst.id}>
+                {inst.status?.running ? "● " : "○ "}
+                {inst.name} ({inst.engine}) :{inst.mixed_port}
+              </option>
+            ))}
+          </select>
+        </div>
+      )}
 
       <nav className="flex-1 space-y-1 px-3 py-2">
         {NAV_ITEMS.map(({ id, icon: Icon }) => {

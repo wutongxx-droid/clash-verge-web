@@ -1,5 +1,6 @@
-use crate::config::{atomic_write, now_ts, AppSettings};
-use crate::state::AppState;
+use crate::config::{atomic_write, now_ts, AppSettings, EngineType, InstanceConfig};
+use crate::kernels::{probe_kernel_version, resolve_kernel_path, validate_instance_config};
+use crate::state::{AppState, InstanceProcess};
 use anyhow::{anyhow, Context, Result};
 use flate2::read::GzDecoder;
 use serde::Serialize;
@@ -13,6 +14,8 @@ use tokio::process::Command;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct CoreStatus {
+    pub instance_id: String,
+    pub engine: EngineType,
     pub running: bool,
     pub pid: Option<u32>,
     pub started_at: Option<i64>,
@@ -21,22 +24,13 @@ pub struct CoreStatus {
     pub binary_exists: bool,
     pub has_rollback: bool,
     pub last_error: Option<String>,
+    pub last_warnings: Vec<String>,
     pub controller_port: u16,
     pub mixed_port: u16,
 }
 
 pub fn probe_version(bin: &Path) -> Option<String> {
-    if !bin.exists() {
-        return None;
-    }
-    let out = std::process::Command::new(bin).arg("-v").output().ok()?;
-    let txt = String::from_utf8_lossy(&out.stdout);
-    let first = txt.lines().next()?.trim();
-    if first.is_empty() {
-        None
-    } else {
-        Some(first.to_string())
-    }
+    probe_kernel_version(&EngineType::Mihomo, bin)
 }
 
 pub fn inject_managed_settings(mut doc: YamlValue, settings: &AppSettings) -> YamlValue {
@@ -68,16 +62,16 @@ pub fn inject_managed_settings(mut doc: YamlValue, settings: &AppSettings) -> Ya
         map.remove(YamlValue::String(k.to_string()));
     }
     set_kv(map, "mixed-port", YamlValue::Number(settings.mixed_port.into()));
-    if settings.socks_enabled {
+    if settings.socks_enabled && settings.socks_port > 0 {
         set_kv(map, "socks-port", YamlValue::Number(settings.socks_port.into()));
     }
-    if settings.http_enabled {
+    if settings.http_enabled && settings.http_port > 0 {
         set_kv(map, "port", YamlValue::Number(settings.http_port.into()));
     }
-    if settings.redir_enabled {
+    if settings.redir_enabled && settings.redir_port > 0 {
         set_kv(map, "redir-port", YamlValue::Number(settings.redir_port.into()));
     }
-    if settings.tproxy_enabled {
+    if settings.tproxy_enabled && settings.tproxy_port > 0 {
         set_kv(map, "tproxy-port", YamlValue::Number(settings.tproxy_port.into()));
     }
 
@@ -241,44 +235,6 @@ rules:
     serde_yaml::from_str(raw).unwrap()
 }
 
-pub async fn validate_config(state: &AppState, yaml_bytes: &[u8]) -> Result<()> {
-    let settings = state.store.read().await.settings.clone();
-    let bin = PathBuf::from(&settings.mihomo_bin);
-    if !bin.exists() {
-        // Basic YAML syntax validation if binary isn't installed yet
-        let _: YamlValue = serde_yaml::from_slice(yaml_bytes)
-            .context("invalid YAML syntax (mihomo binary not found for deep validation)")?;
-        return Ok(());
-    }
-    let home = state.paths.mihomo_home();
-    let tmp_cfg = home.join(format!("validate-{}.yaml", uuid::Uuid::new_v4()));
-    atomic_write(&tmp_cfg, yaml_bytes)?;
-    let out = Command::new(&bin)
-        .arg("-t")
-        .arg("-d")
-        .arg(&home)
-        .arg("-f")
-        .arg(&tmp_cfg)
-        .output()
-        .await;
-    let _ = fs::remove_file(&tmp_cfg);
-    let out = out.context("failed to execute mihomo -t")?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        return Err(anyhow!(
-            "mihomo validation failed: {}{}",
-            stdout.trim(),
-            if stderr.trim().is_empty() {
-                String::new()
-            } else {
-                format!(" | {}", stderr.trim())
-            }
-        ));
-    }
-    Ok(())
-}
-
 pub async fn ensure_bootstrap_binary(bin_path: &Path) -> Result<()> {
     if bin_path.exists() {
         return Ok(());
@@ -300,13 +256,14 @@ pub async fn ensure_bootstrap_binary(bin_path: &Path) -> Result<()> {
     Ok(())
 }
 
-pub fn copy_geo_assets_if_missing(mihomo_home: &Path) {
+pub fn copy_geo_assets_if_missing(target_home: &Path) {
+    let _ = fs::create_dir_all(target_home);
     let mut dirs = Vec::new();
     if let Ok(home) = std::env::var("HOME") {
         dirs.push(PathBuf::from(home).join(".local/share/io.github.clash-verge-rev.clash-verge-rev"));
     }
     for file in ["Country.mmdb", "geoip.dat", "geosite.dat", "ASN.mmdb"] {
-        let dst = mihomo_home.join(file);
+        let dst = target_home.join(file);
         if dst.exists() {
             continue;
         }
@@ -322,17 +279,79 @@ pub fn copy_geo_assets_if_missing(mihomo_home: &Path) {
     }
 }
 
-pub async fn core_status(state: &AppState) -> CoreStatus {
-    let settings = state.store.read().await.settings.clone();
-    let bin = PathBuf::from(&settings.mihomo_bin);
-    let rollback = bin.with_extension("bak");
-    let mut proc = state.mihomo.lock().await;
+pub fn copy_geo_assets_from_default(default_home: &Path, target_home: &Path) {
+    if default_home == target_home {
+        return;
+    }
+    let _ = fs::create_dir_all(target_home);
+    for file in ["Country.mmdb", "geoip.dat", "geosite.dat", "ASN.mmdb"] {
+        let dst = target_home.join(file);
+        let src = default_home.join(file);
+        if !dst.exists() && src.exists() {
+            let _ = fs::copy(&src, &dst);
+        }
+    }
+}
+
+async fn get_instance_config(state: &AppState, instance_id: &str) -> Result<(InstanceConfig, Option<PathBuf>)> {
+    let store = state.store.read().await;
+    let inst = store
+        .instances
+        .iter()
+        .find(|i| i.id == instance_id)
+        .cloned()
+        .ok_or_else(|| anyhow!("instance not found: {}", instance_id))?;
+    let bin = resolve_kernel_path(&store, &inst.engine, inst.kernel_id.as_deref());
+    Ok((inst, bin))
+}
+
+pub async fn instance_status(state: &AppState, instance_id: &str) -> CoreStatus {
+    let store = state.store.read().await;
+    let inst_opt = store.instances.iter().find(|i| i.id == instance_id).cloned();
+    let (engine, bin_opt, controller_port, mixed_port, stored_warnings) = match inst_opt {
+        Some(inst) => {
+            let bin = resolve_kernel_path(&store, &inst.engine, inst.kernel_id.as_deref());
+            (
+                inst.engine,
+                bin,
+                inst.controller_port,
+                inst.mixed_port,
+                inst.last_warnings,
+            )
+        }
+        None => {
+            let bin = PathBuf::from(&store.settings.mihomo_bin);
+            (
+                EngineType::Mihomo,
+                if bin.exists() { Some(bin) } else { None },
+                store.settings.controller_port,
+                store.settings.mixed_port,
+                Vec::new(),
+            )
+        }
+    };
+    let bin_str = bin_opt
+        .as_ref()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let bin_exists = bin_opt.as_ref().map(|p| p.exists()).unwrap_or(false);
+    let rollback = bin_opt
+        .as_ref()
+        .map(|p| p.with_extension("bak").exists())
+        .unwrap_or(false);
+    drop(store);
+
+    let mut map = state.instances.lock().await;
+    let proc = map.entry(instance_id.to_string()).or_insert_with(|| InstanceProcess {
+        engine: engine.clone(),
+        ..Default::default()
+    });
     let mut running = false;
     if let Some(child) = proc.child.as_mut() {
         match child.try_wait() {
             Ok(None) => running = true,
             Ok(Some(status)) => {
-                proc.last_error = Some(format!("mihomo exited with {}", status));
+                proc.last_error = Some(format!("{:?} exited with {}", engine, status));
                 proc.child = None;
                 proc.pid = None;
             }
@@ -341,65 +360,120 @@ pub async fn core_status(state: &AppState) -> CoreStatus {
             }
         }
     }
-    if proc.version.is_none() && bin.exists() {
-        proc.version = probe_version(&bin);
+    if proc.version.is_none() {
+        if let Some(ref b) = bin_opt {
+            proc.version = probe_kernel_version(&engine, b);
+        }
     }
+    let warnings = if proc.last_warnings.is_empty() {
+        stored_warnings
+    } else {
+        proc.last_warnings.clone()
+    };
+
     CoreStatus {
+        instance_id: instance_id.to_string(),
+        engine,
         running,
         pid: proc.pid,
         started_at: proc.started_at,
         version: proc.version.clone(),
-        binary_path: settings.mihomo_bin,
-        binary_exists: bin.exists(),
-        has_rollback: rollback.exists(),
+        binary_path: bin_str,
+        binary_exists: bin_exists,
+        has_rollback: rollback,
         last_error: proc.last_error.clone(),
-        controller_port: settings.controller_port,
-        mixed_port: settings.mixed_port,
+        last_warnings: warnings,
+        controller_port,
+        mixed_port,
+    }
+}
+
+pub async fn core_status(state: &AppState) -> CoreStatus {
+    instance_status(state, "default").await
+}
+
+pub async fn stop_instance(state: &AppState, instance_id: &str) -> Result<()> {
+    crate::telemetry::stop_instance_collectors(state, instance_id).await;
+    let mut map = state.instances.lock().await;
+    if let Some(proc) = map.get_mut(instance_id) {
+        if let Some(mut child) = proc.child.take() {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+        }
+        proc.pid = None;
+        proc.started_at = None;
+    }
+    Ok(())
+}
+
+pub async fn stop_all_instances(state: &AppState) {
+    let ids: Vec<String> = state.instances.lock().await.keys().cloned().collect();
+    for id in ids {
+        let _ = stop_instance(state, &id).await;
     }
 }
 
 pub async fn stop_core(state: &AppState) -> Result<()> {
-    let mut proc = state.mihomo.lock().await;
-    if let Some(mut child) = proc.child.take() {
-        let _ = child.kill().await;
-        let _ = child.wait().await;
-    }
-    proc.pid = None;
-    proc.started_at = None;
-    Ok(())
+    stop_instance(state, "default").await
 }
 
-pub async fn start_core(state: &AppState) -> Result<CoreStatus> {
-    let settings = state.store.read().await.settings.clone();
-    let bin = PathBuf::from(&settings.mihomo_bin);
+pub async fn start_instance_process(state: &AppState, instance_id: &str) -> Result<CoreStatus> {
+    let (inst, bin_opt) = get_instance_config(state, instance_id).await?;
+    let bin = bin_opt.ok_or_else(|| {
+        anyhow!(
+            "未找到可用的 {:?} 内核，请先在「内核库」中下载或上传",
+            inst.engine
+        )
+    })?;
     if !bin.exists() {
-        let mut proc = state.mihomo.lock().await;
-        proc.last_error = Some(format!("mihomo binary not found: {}", settings.mihomo_bin));
-        return Err(anyhow!("mihomo binary not found: {}", settings.mihomo_bin));
+        return Err(anyhow!("内核文件不存在: {:?}", bin));
     }
 
-    let cfg = state.paths.active_config();
+    let home = state.paths.instance_home(instance_id);
+    fs::create_dir_all(&home)?;
+    if inst.engine == EngineType::Mihomo {
+        copy_geo_assets_if_missing(&home);
+        copy_geo_assets_from_default(&state.paths.mihomo_home(), &home);
+    }
+
+    let cfg = state.paths.instance_config_path(instance_id, &inst.engine);
     if !cfg.exists() {
-        let minimal = inject_managed_settings(default_minimal_config(), &settings);
-        let bytes = serde_yaml::to_string(&minimal)?.into_bytes();
-        atomic_write(&cfg, &bytes)?;
+        return Err(anyhow!("实例配置文件尚未生成: {:?}", cfg));
     }
 
-    stop_core(state).await?;
+    // Stop previous child for this instance (without racing)
+    {
+        let mut map = state.instances.lock().await;
+        if let Some(proc) = map.get_mut(instance_id) {
+            if let Some(mut child) = proc.child.take() {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+            }
+            proc.pid = None;
+        }
+    }
 
-    let home = state.paths.mihomo_home();
-    let log_file = home.join("mihomo-process.log");
+    let log_name = match inst.engine {
+        EngineType::Mihomo => "mihomo-process.log",
+        EngineType::SingBox => "singbox-process.log",
+    };
+    let log_file = home.join(log_name);
     let stdout_f = fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(&log_file)?;
     let stderr_f = stdout_f.try_clone()?;
 
-    let child = Command::new(&bin)
-        .arg("-d")
-        .arg(&home)
-        .arg("-f")
-        .arg(&cfg)
+    let mut cmd = Command::new(&bin);
+    match inst.engine {
+        EngineType::Mihomo => {
+            cmd.arg("-d").arg(&home).arg("-f").arg(&cfg);
+        }
+        EngineType::SingBox => {
+            cmd.arg("run").arg("-c").arg(&cfg).current_dir(&home);
+        }
+    }
+    let child = cmd
         .stdout(Stdio::from(stdout_f))
         .stderr(Stdio::from(stderr_f))
         .kill_on_drop(true)
@@ -407,37 +481,75 @@ pub async fn start_core(state: &AppState) -> Result<CoreStatus> {
         .with_context(|| format!("failed to spawn {:?}", bin))?;
 
     let pid = child.id();
-    let version = probe_version(&bin);
+    let version = probe_kernel_version(&inst.engine, &bin);
     {
-        let mut proc = state.mihomo.lock().await;
+        let mut map = state.instances.lock().await;
+        let proc = map
+            .entry(instance_id.to_string())
+            .or_insert_with(InstanceProcess::default);
         proc.child = Some(child);
         proc.pid = pid;
         proc.started_at = Some(now_ts());
         proc.version = version;
+        proc.engine = inst.engine.clone();
         proc.last_error = None;
     }
 
-    // Brief health wait
+    // Brief health wait to catch immediate crash on bad port bind etc.
     tokio::time::sleep(std::time::Duration::from_millis(600)).await;
-    Ok(core_status(state).await)
+    let st = instance_status(state, instance_id).await;
+    if st.running {
+        crate::telemetry::spawn_instance_collectors(state.clone(), instance_id.to_string()).await;
+    }
+    Ok(st)
 }
 
-pub async fn reload_or_restart_core(state: &AppState, yaml_bytes: &[u8]) -> Result<()> {
-    validate_config(state, yaml_bytes).await?;
-    let cfg_path = state.paths.active_config();
-    atomic_write(&cfg_path, yaml_bytes)?;
+pub async fn reload_or_restart_instance(
+    state: &AppState,
+    instance_id: &str,
+    config_bytes: &[u8],
+    warnings: Vec<String>,
+) -> Result<()> {
+    let (inst, bin_opt) = get_instance_config(state, instance_id).await?;
+    let bin = bin_opt.ok_or_else(|| {
+        anyhow!(
+            "未找到可用的 {:?} 内核，请先在「内核库」中下载或上传",
+            inst.engine
+        )
+    })?;
+    let home = state.paths.instance_home(instance_id);
+    fs::create_dir_all(&home)?;
+    if inst.engine == EngineType::Mihomo {
+        copy_geo_assets_if_missing(&home);
+        copy_geo_assets_from_default(&state.paths.mihomo_home(), &home);
+    }
 
-    let status = core_status(state).await;
-    if status.running {
-        let settings = state.store.read().await.settings.clone();
-        let url = format!(
-            "http://127.0.0.1:{}/configs?force=true",
-            settings.controller_port
-        );
+    validate_instance_config(&inst.engine, &bin, &home, config_bytes).await?;
+
+    let cfg_path = state.paths.instance_config_path(instance_id, &inst.engine);
+    atomic_write(&cfg_path, config_bytes)?;
+
+    {
+        let mut store = state.store.write().await;
+        if let Some(i) = store.instances.iter_mut().find(|i| i.id == instance_id) {
+            i.last_warnings = warnings.clone();
+        }
+        let _ = state.paths.save_store(&store);
+    }
+    {
+        let mut map = state.instances.lock().await;
+        map.entry(instance_id.to_string())
+            .or_default()
+            .last_warnings = warnings;
+    }
+
+    let status = instance_status(state, instance_id).await;
+    if status.running && inst.engine == EngineType::Mihomo {
+        let url = format!("http://127.0.0.1:{}/configs?force=true", inst.controller_port);
         let res = state
             .http_client
             .put(&url)
-            .bearer_auth(&settings.controller_secret)
+            .bearer_auth(&inst.controller_secret)
             .json(&serde_json::json!({
                 "path": cfg_path.to_string_lossy()
             }))
@@ -446,15 +558,37 @@ pub async fn reload_or_restart_core(state: &AppState, yaml_bytes: &[u8]) -> Resu
         match res {
             Ok(r) if r.status().is_success() => return Ok(()),
             Ok(r) => {
-                tracing::warn!("hot reload returned {}, restarting core", r.status());
+                tracing::warn!(
+                    "instance {} hot reload returned {}, restarting",
+                    instance_id,
+                    r.status()
+                );
             }
             Err(e) => {
-                tracing::warn!("hot reload failed ({}), restarting core", e);
+                tracing::warn!(
+                    "instance {} hot reload failed ({}), restarting",
+                    instance_id,
+                    e
+                );
             }
         }
     }
-    start_core(state).await?;
+    let st = start_instance_process(state, instance_id).await?;
+    if !st.running {
+        return Err(anyhow!(
+            st.last_error
+                .unwrap_or_else(|| "实例启动失败，请检查进程日志".to_string())
+        ));
+    }
     Ok(())
+}
+
+pub async fn start_core(state: &AppState) -> Result<CoreStatus> {
+    start_instance_process(state, "default").await
+}
+
+pub async fn reload_or_restart_core(state: &AppState, yaml_bytes: &[u8]) -> Result<()> {
+    reload_or_restart_instance(state, "default", yaml_bytes, Vec::new()).await
 }
 
 pub async fn check_latest_mihomo_release(state: &AppState) -> Result<serde_json::Value> {
@@ -466,7 +600,7 @@ pub async fn check_latest_mihomo_release(state: &AppState) -> Result<serde_json:
                 settings.mixed_port
             ))?)
             .timeout(std::time::Duration::from_secs(15))
-            .user_agent("clash-verge-web/0.1")
+            .user_agent("clash-verge-web/0.3")
             .build()
             .unwrap_or_else(|_| state.http_client.clone())
     } else {
@@ -483,7 +617,7 @@ pub async fn check_latest_mihomo_release(state: &AppState) -> Result<serde_json:
             state
                 .http_client
                 .get("https://api.github.com/repos/MetaCubeX/mihomo/releases/latest")
-                .header("User-Agent", "clash-verge-web/0.1")
+                .header("User-Agent", "clash-verge-web/0.3")
                 .send()
                 .await?
         }
@@ -497,27 +631,28 @@ pub async fn check_latest_mihomo_release(state: &AppState) -> Result<serde_json:
         other => other,
     };
     let asset = json["assets"].as_array().and_then(|arr| {
-        arr.iter().find(|a| {
-            let name = a["name"].as_str().unwrap_or("");
-            name.contains(&format!("mihomo-linux-{}-", expected_arch))
-                && name.ends_with(".gz")
-                && !name.contains("compatible")
-                && !name.contains("go120")
-                && !name.contains("go121")
-                && !name.contains("go122")
-                && !name.contains("go123")
-                && !name.contains("v1")
-                && !name.contains("v2")
-                && !name.contains("v3")
-        })
-        .or_else(|| {
-            arr.iter().find(|a| {
+        arr.iter()
+            .find(|a| {
                 let name = a["name"].as_str().unwrap_or("");
                 name.contains(&format!("mihomo-linux-{}-", expected_arch))
                     && name.ends_with(".gz")
                     && !name.contains("compatible")
+                    && !name.contains("go120")
+                    && !name.contains("go121")
+                    && !name.contains("go122")
+                    && !name.contains("go123")
+                    && !name.contains("v1")
+                    && !name.contains("v2")
+                    && !name.contains("v3")
             })
-        })
+            .or_else(|| {
+                arr.iter().find(|a| {
+                    let name = a["name"].as_str().unwrap_or("");
+                    name.contains(&format!("mihomo-linux-{}-", expected_arch))
+                        && name.ends_with(".gz")
+                        && !name.contains("compatible")
+                })
+            })
     });
     Ok(serde_json::json!({
         "latest_tag": tag,
@@ -536,7 +671,7 @@ pub async fn update_mihomo_binary(state: &AppState, download_url: &str) -> Resul
             settings.mixed_port
         ))?)
         .timeout(std::time::Duration::from_secs(120))
-        .user_agent("clash-verge-web/0.1")
+        .user_agent("clash-verge-web/0.3")
         .build()
         .unwrap_or_else(|_| state.http_client.clone());
 
@@ -556,7 +691,10 @@ pub async fn update_mihomo_binary(state: &AppState, download_url: &str) -> Resul
     let mut bin_bytes = Vec::new();
     decoder.read_to_end(&mut bin_bytes)?;
     if bin_bytes.len() < 1_000_000 {
-        return Err(anyhow!("downloaded binary seems too small ({} bytes)", bin_bytes.len()));
+        return Err(anyhow!(
+            "downloaded binary seems too small ({} bytes)",
+            bin_bytes.len()
+        ));
     }
 
     let bin = PathBuf::from(&settings.mihomo_bin);
@@ -574,8 +712,10 @@ pub async fn update_mihomo_binary(state: &AppState, download_url: &str) -> Resul
     }
     fs::rename(&tmp, &bin)?;
     {
-        let mut proc = state.mihomo.lock().await;
-        proc.version = probe_version(&bin);
+        let mut map = state.instances.lock().await;
+        if let Some(proc) = map.get_mut("default") {
+            proc.version = probe_version(&bin);
+        }
     }
     start_core(state).await
 }
@@ -592,8 +732,10 @@ pub async fn rollback_mihomo_binary(state: &AppState) -> Result<CoreStatus> {
     fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755))?;
     fs::rename(&tmp, &bin)?;
     {
-        let mut proc = state.mihomo.lock().await;
-        proc.version = probe_version(&bin);
+        let mut map = state.instances.lock().await;
+        if let Some(proc) = map.get_mut("default") {
+            proc.version = probe_version(&bin);
+        }
     }
     start_core(state).await
 }

@@ -137,9 +137,10 @@ const SOURCE_META: Record<string, { label: string; cls: string }> = {
 };
 
 export const RulesPage: React.FC<{
+  instanceId?: string;
   initialProfileId?: string | null;
   onCoreChanged?: () => void;
-}> = ({ initialProfileId, onCoreChanged }) => {
+}> = ({ instanceId = "default", initialProfileId, onCoreChanged }) => {
   const [tab, setTab] = useState<"active" | "editor" | "providers" | "test">(
     initialProfileId ? "editor" : "active"
   );
@@ -233,7 +234,9 @@ export const RulesPage: React.FC<{
           : api.getProfileEnhancements(pid),
         api
           .clash<{ providers: Record<string, ClashRuleProvider> }>(
-            "providers/rules"
+            "providers/rules",
+            undefined,
+            instanceId
           )
           .catch(() => ({ providers: {} })),
       ]);

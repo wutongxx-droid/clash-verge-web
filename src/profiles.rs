@@ -1,13 +1,16 @@
 use crate::config::{
-    now_ts, CollectionConfig, EnhancementSet, ManualNode, ProfileMeta, ProfileType,
-    RuleProviderItem, SubscriptionExtra,
+    now_ts, CollectionConfig, EngineType, EnhancementSet, InstanceConfig, ManualNode,
+    ProfileMeta, ProfileType, RuleProviderItem, StoreData, SubscriptionExtra,
 };
 use crate::js_engine::run_script;
-use crate::mihomo::{default_minimal_config, inject_managed_settings, reload_or_restart_core};
+use crate::mihomo::{
+    default_minimal_config, inject_managed_settings, reload_or_restart_instance,
+};
 use crate::rules_engine::{
     extract_proxy_groups, inject_custom_groups, inject_rule_providers, insert_append_smart,
     is_match_rule, normalize_rule, parse_rule_parts, AnnotatedRule,
 };
+use crate::singbox_compiler::compile_clash_to_singbox;
 use crate::state::AppState;
 use anyhow::{anyhow, Context, Result};
 use regex::Regex;
@@ -765,13 +768,376 @@ pub async fn apply_rule_template(
     Ok(())
 }
 
+pub fn ensure_default_instance(store: &mut StoreData) {
+    let default_kid = store
+        .kernels
+        .iter()
+        .find(|k| k.engine == EngineType::Mihomo)
+        .map(|k| k.id.clone());
+
+    if let Some(inst) = store.instances.iter_mut().find(|i| i.id == "default") {
+        if inst.controller_secret.is_empty() {
+            inst.controller_secret = store.settings.controller_secret.clone();
+        }
+        if inst.kernel_id.is_none() {
+            inst.kernel_id = default_kid;
+        }
+        // Keep legacy active_profile_id synced
+        if inst.active_profile_id.is_none() && store.active_profile_id.is_some() {
+            inst.active_profile_id = store.active_profile_id.clone();
+        }
+        return;
+    }
+
+    let inst = InstanceConfig {
+        id: "default".to_string(),
+        name: "主实例".to_string(),
+        engine: EngineType::Mihomo,
+        kernel_id: default_kid,
+        active_profile_id: store.active_profile_id.clone(),
+        controller_port: store.settings.controller_port,
+        controller_secret: store.settings.controller_secret.clone(),
+        mixed_port: store.settings.mixed_port,
+        socks_port: store.settings.socks_port,
+        socks_enabled: store.settings.socks_enabled,
+        http_port: store.settings.http_port,
+        http_enabled: store.settings.http_enabled,
+        redir_port: store.settings.redir_port,
+        redir_enabled: store.settings.redir_enabled,
+        allow_lan: store.settings.allow_lan,
+        auto_start: true,
+        port_bindings: Vec::new(),
+        tun: store.settings.tun.clone(),
+        last_warnings: Vec::new(),
+    };
+    store.instances.insert(0, inst);
+}
+
+pub fn check_port_conflicts(store: &StoreData, candidate: &InstanceConfig) -> Vec<String> {
+    use std::collections::HashMap;
+    let mut used: HashMap<u16, String> = HashMap::new();
+    let mut conflicts = Vec::new();
+
+    used.insert(store.settings.web_port, "Web 控制台".to_string());
+
+    let mut reg = |port: u16, label: String| {
+        if port == 0 {
+            return;
+        }
+        if let Some(prev) = used.get(&port) {
+            conflicts.push(format!("端口 {} 冲突：{} 与 {}", port, prev, label));
+        } else {
+            used.insert(port, label);
+        }
+    };
+
+    for inst in &store.instances {
+        if inst.id == candidate.id {
+            continue;
+        }
+        reg(inst.controller_port, format!("实例「{}」控制端口", inst.name));
+        reg(inst.mixed_port, format!("实例「{}」Mixed 端口", inst.name));
+        if inst.socks_enabled {
+            reg(inst.socks_port, format!("实例「{}」SOCKS 端口", inst.name));
+        }
+        if inst.http_enabled {
+            reg(inst.http_port, format!("实例「{}」HTTP 端口", inst.name));
+        }
+        if inst.redir_enabled {
+            reg(inst.redir_port, format!("实例「{}」Redir 端口", inst.name));
+        }
+        for pb in &inst.port_bindings {
+            if pb.enabled && pb.port > 0 {
+                reg(
+                    pb.port,
+                    format!(
+                        "实例「{}」多端口绑定({})",
+                        inst.name,
+                        if pb.name.is_empty() {
+                            pb.target.as_str()
+                        } else {
+                            pb.name.as_str()
+                        }
+                    ),
+                );
+            }
+        }
+    }
+
+    reg(
+        candidate.controller_port,
+        format!("实例「{}」控制端口", candidate.name),
+    );
+    reg(
+        candidate.mixed_port,
+        format!("实例「{}」Mixed 端口", candidate.name),
+    );
+    if candidate.socks_enabled {
+        reg(
+            candidate.socks_port,
+            format!("实例「{}」SOCKS 端口", candidate.name),
+        );
+    }
+    if candidate.http_enabled {
+        reg(
+            candidate.http_port,
+            format!("实例「{}」HTTP 端口", candidate.name),
+        );
+    }
+    if candidate.redir_enabled {
+        reg(
+            candidate.redir_port,
+            format!("实例「{}」Redir 端口", candidate.name),
+        );
+    }
+    for pb in &candidate.port_bindings {
+        if pb.enabled && pb.port > 0 {
+            reg(
+                pb.port,
+                format!(
+                    "实例「{}」多端口绑定({})",
+                    candidate.name,
+                    if pb.name.is_empty() {
+                        pb.target.as_str()
+                    } else {
+                        pb.name.as_str()
+                    }
+                ),
+            );
+        }
+    }
+
+    conflicts
+}
+
+pub fn inject_mihomo_listeners(doc: &mut YamlValue, inst: &InstanceConfig) {
+    let active_bindings: Vec<_> = inst
+        .port_bindings
+        .iter()
+        .filter(|pb| pb.enabled && pb.port > 0 && !pb.target.trim().is_empty())
+        .collect();
+    if active_bindings.is_empty() {
+        return;
+    }
+    if !doc.is_mapping() {
+        *doc = YamlValue::Mapping(Mapping::new());
+    }
+    let map = doc.as_mapping_mut().unwrap();
+    let listen_addr = if inst.allow_lan { "0.0.0.0" } else { "127.0.0.1" };
+
+    let mut listeners = map
+        .get(YamlValue::String("listeners".to_string()))
+        .and_then(|v| v.as_sequence().cloned())
+        .unwrap_or_default();
+    let mut sub_rules = map
+        .get(YamlValue::String("sub-rules".to_string()))
+        .and_then(|v| v.as_mapping().cloned())
+        .unwrap_or_default();
+
+    for pb in active_bindings {
+        let lname = format!("port-{}", pb.port);
+        let ltype = match pb.protocol.as_str() {
+            "http" => "http",
+            "socks" | "socks5" => "socks",
+            _ => "mixed",
+        };
+        let mut lm = Mapping::new();
+        lm.insert(YamlValue::String("name".to_string()), YamlValue::String(lname.clone()));
+        lm.insert(YamlValue::String("type".to_string()), YamlValue::String(ltype.to_string()));
+        lm.insert(YamlValue::String("port".to_string()), YamlValue::Number(pb.port.into()));
+        lm.insert(
+            YamlValue::String("listen".to_string()),
+            YamlValue::String(listen_addr.to_string()),
+        );
+        if !pb.username.trim().is_empty() && !pb.password.trim().is_empty() {
+            let mut u = Mapping::new();
+            u.insert(
+                YamlValue::String("username".to_string()),
+                YamlValue::String(pb.username.trim().to_string()),
+            );
+            u.insert(
+                YamlValue::String("password".to_string()),
+                YamlValue::String(pb.password.trim().to_string()),
+            );
+            lm.insert(
+                YamlValue::String("users".to_string()),
+                YamlValue::Sequence(vec![YamlValue::Mapping(u)]),
+            );
+        }
+
+        if pb.mode == "strict" {
+            // Native Mihomo listener proxy binding: 100% of traffic routes directly to target
+            lm.insert(
+                YamlValue::String("proxy".to_string()),
+                YamlValue::String(pb.target.trim().to_string()),
+            );
+        } else {
+            // keep_direct: isolate LAN/CN direct routing via sub-rules so main port is untouched
+            let rule_name = format!("{}-rule", lname);
+            lm.insert(
+                YamlValue::String("rule".to_string()),
+                YamlValue::String(rule_name.clone()),
+            );
+            let sr = vec![
+                YamlValue::String("IP-CIDR,127.0.0.0/8,DIRECT,no-resolve".to_string()),
+                YamlValue::String("IP-CIDR,192.168.0.0/16,DIRECT,no-resolve".to_string()),
+                YamlValue::String("IP-CIDR,10.0.0.0/8,DIRECT,no-resolve".to_string()),
+                YamlValue::String("IP-CIDR,172.16.0.0/12,DIRECT,no-resolve".to_string()),
+                YamlValue::String("GEOSITE,CN,DIRECT".to_string()),
+                YamlValue::String("GEOIP,CN,DIRECT,no-resolve".to_string()),
+                YamlValue::String(format!("MATCH,{}", pb.target.trim())),
+            ];
+            sub_rules.insert(YamlValue::String(rule_name), YamlValue::Sequence(sr));
+        }
+
+        // Remove any existing listener with same name
+        listeners.retain(|item| {
+            item.as_mapping()
+                .and_then(|m| m.get(YamlValue::String("name".to_string())))
+                .and_then(|v| v.as_str())
+                != Some(lname.as_str())
+        });
+        listeners.push(YamlValue::Mapping(lm));
+    }
+
+    map.insert(
+        YamlValue::String("listeners".to_string()),
+        YamlValue::Sequence(listeners),
+    );
+    if !sub_rules.is_empty() {
+        map.insert(
+            YamlValue::String("sub-rules".to_string()),
+            YamlValue::Mapping(sub_rules),
+        );
+    }
+}
+
+pub fn apply_instance_settings_to_app(
+    base: &crate::config::AppSettings,
+    inst: &InstanceConfig,
+) -> crate::config::AppSettings {
+    let mut s = base.clone();
+    s.controller_port = inst.controller_port;
+    s.controller_secret = inst.controller_secret.clone();
+    s.mixed_port = inst.mixed_port;
+    s.socks_port = inst.socks_port;
+    s.socks_enabled = inst.socks_enabled;
+    s.http_port = inst.http_port;
+    s.http_enabled = inst.http_enabled;
+    s.redir_port = inst.redir_port;
+    s.redir_enabled = inst.redir_enabled;
+    s.allow_lan = inst.allow_lan;
+    s.tun = inst.tun.clone();
+    s
+}
+
+pub async fn compose_instance_config(
+    state: &AppState,
+    instance_id: &str,
+) -> Result<(Vec<u8>, usize, Vec<String>)> {
+    let (inst, settings) = {
+        let store = state.store.read().await;
+        let inst = store
+            .instances
+            .iter()
+            .find(|i| i.id == instance_id)
+            .cloned()
+            .ok_or_else(|| anyhow!("instance not found: {}", instance_id))?;
+        (inst, store.settings.clone())
+    };
+
+    let (mut doc, node_count) = match inst.active_profile_id.as_deref() {
+        Some(pid) if !pid.is_empty() => match compose_profile_yaml(state, pid).await {
+            Ok(pair) => pair,
+            Err(e) => {
+                tracing::warn!(
+                    "instance {} profile {} compose failed ({}), using minimal config",
+                    instance_id,
+                    pid,
+                    e
+                );
+                (default_minimal_config(), 0)
+            }
+        },
+        _ => (default_minimal_config(), 0),
+    };
+
+    match inst.engine {
+        EngineType::Mihomo => {
+            let eff_settings = apply_instance_settings_to_app(&settings, &inst);
+            doc = inject_managed_settings(doc, &eff_settings);
+            inject_mihomo_listeners(&mut doc, &inst);
+            let yaml = serde_yaml::to_string(&doc)?;
+            Ok((yaml.into_bytes(), node_count, Vec::new()))
+        }
+        EngineType::SingBox => {
+            let compiled = compile_clash_to_singbox(&doc, &inst, &settings);
+            let json_bytes = serde_json::to_vec_pretty(&compiled.json)?;
+            Ok((json_bytes, compiled.node_count, compiled.warnings))
+        }
+    }
+}
+
+pub async fn apply_instance(state: &AppState, instance_id: &str) -> Result<usize> {
+    let (config_bytes, node_count, warnings) = compose_instance_config(state, instance_id).await?;
+    reload_or_restart_instance(state, instance_id, &config_bytes, warnings).await?;
+    Ok(node_count)
+}
+
+pub async fn reapply_all_running_instances(state: &AppState) {
+    let running_ids: Vec<String> = {
+        let map = state.instances.lock().await;
+        map.iter()
+            .filter(|(_, p)| p.child.is_some())
+            .map(|(id, _)| id.clone())
+            .collect()
+    };
+    for id in running_ids {
+        if let Err(e) = apply_instance(state, &id).await {
+            tracing::warn!("Failed to reapply instance {}: {}", id, e);
+        }
+    }
+}
+
+pub async fn reapply_running_instances_for_profile(state: &AppState, profile_id: &str) {
+    let target_ids: Vec<String> = {
+        let store = state.store.read().await;
+        let map = state.instances.lock().await;
+        store
+            .instances
+            .iter()
+            .filter(|i| {
+                i.active_profile_id.as_deref() == Some(profile_id)
+                    && map.get(&i.id).map(|p| p.child.is_some()).unwrap_or(false)
+            })
+            .map(|i| i.id.clone())
+            .collect()
+    };
+    for id in target_ids {
+        if let Err(e) = apply_instance(state, &id).await {
+            tracing::warn!(
+                "Failed to reapply instance {} for profile {}: {}",
+                id,
+                profile_id,
+                e
+            );
+        }
+    }
+}
+
 pub async fn activate_profile(state: &AppState, profile_id: &str) -> Result<usize> {
-    let (doc, node_count) = compose_profile_yaml(state, profile_id).await?;
-    let yaml_str = serde_yaml::to_string(&doc)?;
-    reload_or_restart_core(state, yaml_str.as_bytes()).await?;
+    {
+        let mut store = state.store.write().await;
+        store.active_profile_id = Some(profile_id.to_string());
+        if let Some(def) = store.instances.iter_mut().find(|i| i.id == "default") {
+            def.active_profile_id = Some(profile_id.to_string());
+        }
+        state.paths.save_store(&store)?;
+    }
+
+    let node_count = apply_instance(state, "default").await?;
 
     let mut store = state.store.write().await;
-    store.active_profile_id = Some(profile_id.to_string());
     if let Some(p) = store.profiles.iter_mut().find(|p| p.id == profile_id) {
         p.node_count = node_count;
         p.last_error = None;
@@ -783,13 +1149,13 @@ pub async fn activate_profile(state: &AppState, profile_id: &str) -> Result<usiz
 pub async fn reapply_active_profile(state: &AppState) -> Result<()> {
     let active_id = state.store.read().await.active_profile_id.clone();
     if let Some(id) = active_id {
-        activate_profile(state, &id).await?;
-    } else {
-        let settings = state.store.read().await.settings.clone();
-        let doc = inject_managed_settings(default_minimal_config(), &settings);
-        let yaml_str = serde_yaml::to_string(&doc)?;
-        reload_or_restart_core(state, yaml_str.as_bytes()).await?;
+        let mut store = state.store.write().await;
+        if let Some(def) = store.instances.iter_mut().find(|i| i.id == "default") {
+            def.active_profile_id = Some(id);
+        }
+        let _ = state.paths.save_store(&store);
     }
+    let _ = apply_instance(state, "default").await?;
     Ok(())
 }
 
@@ -946,11 +1312,11 @@ pub async fn refresh_profile(state: &AppState, profile_id: &str) -> Result<Profi
                     }
                 }
             }
-            let (doc, node_count) = compose_profile_yaml(state, &meta.id).await?;
-            let yaml_str = serde_yaml::to_string(&doc)?;
+            let (_, node_count) = compose_profile_yaml(state, &meta.id).await?;
             if is_active {
-                reload_or_restart_core(state, yaml_str.as_bytes()).await?;
+                let _ = apply_instance(state, "default").await?;
             }
+            reapply_running_instances_for_profile(state, &meta.id).await;
             let mut store = state.store.write().await;
             let updated = store
                 .profiles
@@ -965,11 +1331,11 @@ pub async fn refresh_profile(state: &AppState, profile_id: &str) -> Result<Profi
             Ok(out)
         }
         ProfileType::Local => {
-            let (doc, node_count) = compose_profile_yaml(state, &meta.id).await?;
-            let yaml_str = serde_yaml::to_string(&doc)?;
+            let (_, node_count) = compose_profile_yaml(state, &meta.id).await?;
             if is_active {
-                reload_or_restart_core(state, yaml_str.as_bytes()).await?;
+                let _ = apply_instance(state, "default").await?;
             }
+            reapply_running_instances_for_profile(state, &meta.id).await;
             let mut store = state.store.write().await;
             let updated = store
                 .profiles
