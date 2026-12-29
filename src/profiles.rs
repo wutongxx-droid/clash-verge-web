@@ -1071,7 +1071,15 @@ pub async fn compose_instance_config(
             Ok((yaml.into_bytes(), node_count, Vec::new()))
         }
         EngineType::SingBox => {
-            let compiled = compile_clash_to_singbox(&doc, &inst, &settings);
+            let mut compiled = compile_clash_to_singbox(&doc, &inst, &settings);
+            let cache_dir = state.paths.root.join("singbox-rulesets");
+            crate::singbox_compiler::localize_singbox_rulesets(
+                &mut compiled,
+                &cache_dir,
+                &state.http_client,
+                settings.mixed_port,
+            )
+            .await;
             let json_bytes = serde_json::to_vec_pretty(&compiled.json)?;
             Ok((json_bytes, compiled.node_count, compiled.warnings))
         }

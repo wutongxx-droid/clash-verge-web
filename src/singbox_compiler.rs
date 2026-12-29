@@ -8,6 +8,7 @@ pub struct CompileResult {
     pub json: JsonValue,
     pub warnings: Vec<String>,
     pub node_count: usize,
+    pub remote_rulesets: Vec<(String, String)>, // (tag, url)
 }
 
 fn ys(m: &serde_yaml::Mapping, key: &str) -> Option<String> {
@@ -38,7 +39,10 @@ fn yu16(m: &serde_yaml::Mapping, key: &str) -> Option<u16> {
 
 fn build_tls_and_transport(m: &serde_yaml::Mapping, out: &mut Map<String, JsonValue>) {
     let tls_enabled = yb(m, "tls")
-        || matches!(ys(m, "type").as_deref(), Some("trojan") | Some("hysteria2") | Some("tuic"));
+        || matches!(
+            ys(m, "type").as_deref(),
+            Some("trojan") | Some("hysteria2") | Some("tuic") | Some("anytls")
+        );
     if tls_enabled {
         let mut tls = Map::new();
         tls.insert("enabled".to_string(), json!(true));
@@ -179,6 +183,14 @@ fn convert_proxy_to_outbound(m: &serde_yaml::Mapping) -> Result<JsonValue, Strin
         "hysteria2" => {
             out.insert("type".to_string(), json!("hysteria2"));
             out.insert("password".to_string(), json!(ys(m, "password").unwrap_or_default()));
+            build_tls_and_transport(m, &mut out);
+        }
+        "anytls" => {
+            out.insert("type".to_string(), json!("anytls"));
+            out.insert(
+                "password".to_string(),
+                json!(ys(m, "password").unwrap_or_default()),
+            );
             build_tls_and_transport(m, &mut out);
         }
         "tuic" => {
@@ -462,10 +474,12 @@ pub fn compile_clash_to_singbox(
     let mut direct_rules: Vec<JsonValue> = Vec::new();
     let mut other_rules: Vec<JsonValue> = Vec::new();
     let mut rule_sets: Vec<JsonValue> = Vec::new();
+    let mut remote_rulesets: Vec<(String, String)> = Vec::new();
     let mut added_rs = HashSet::new();
 
-    let ensure_rs = |tag: &str, url: &str, rule_sets: &mut Vec<JsonValue>, added: &mut HashSet<String>| {
-        if added.insert(tag.to_string()) {
+    let mut ensure_rs = |tag: &str, url: &str| {
+        if added_rs.insert(tag.to_string()) {
+            remote_rulesets.push((tag.to_string(), url.to_string()));
             rule_sets.push(json!({
                 "type": "remote",
                 "tag": tag,
@@ -544,10 +558,10 @@ pub fn compile_clash_to_singbox(
                     let slug = pl.to_ascii_lowercase();
                     let tag = format!("geosite-{}", slug);
                     let url = format!(
-                        "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-{}.srs",
+                        "https://testingcf.jsdelivr.net/gh/SagerNet/sing-geosite@rule-set/geosite-{}.srs",
                         slug
                     );
-                    ensure_rs(&tag, &url, &mut rule_sets, &mut added_rs);
+                    ensure_rs(&tag, &url);
                     let mut m = Map::new();
                     m.insert("rule_set".to_string(), json!([tag]));
                     Some(attach_action(m))
@@ -556,10 +570,10 @@ pub fn compile_clash_to_singbox(
                     let slug = pl.to_ascii_lowercase();
                     let tag = format!("geoip-{}", slug);
                     let url = format!(
-                        "https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/geoip-{}.srs",
+                        "https://testingcf.jsdelivr.net/gh/SagerNet/sing-geoip@rule-set/geoip-{}.srs",
                         slug
                     );
-                    ensure_rs(&tag, &url, &mut rule_sets, &mut added_rs);
+                    ensure_rs(&tag, &url);
                     let mut m = Map::new();
                     m.insert("rule_set".to_string(), json!([tag]));
                     Some(attach_action(m))
@@ -621,5 +635,132 @@ pub fn compile_clash_to_singbox(
         json: cfg,
         warnings,
         node_count,
+        remote_rulesets,
+    }
+}
+
+pub async fn localize_singbox_rulesets(
+    compiled: &mut CompileResult,
+    cache_dir: &std::path::Path,
+    direct_client: &reqwest::Client,
+    proxy_port: u16,
+) {
+    if compiled.remote_rulesets.is_empty() {
+        return;
+    }
+    let _ = std::fs::create_dir_all(cache_dir);
+    let proxy_client = if proxy_port > 0 {
+        reqwest::Proxy::all(format!("http://127.0.0.1:{}", proxy_port))
+            .ok()
+            .and_then(|p| {
+                reqwest::Client::builder()
+                    .proxy(p)
+                    .timeout(std::time::Duration::from_secs(20))
+                    .build()
+                    .ok()
+            })
+    } else {
+        None
+    };
+
+    let mut local_paths: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+    let mut missing_tags: HashSet<String> = HashSet::new();
+
+    for (tag, url) in &compiled.remote_rulesets {
+        let path = cache_dir.join(format!("{}.srs", tag));
+        let fresh = path
+            .metadata()
+            .and_then(|m| {
+                let age = m.modified()?.elapsed().unwrap_or_default();
+                Ok(m.len() > 32 && age.as_secs() < 86400)
+            })
+            .unwrap_or(false);
+        if fresh {
+            local_paths.insert(tag.clone(), path.to_string_lossy().to_string());
+            continue;
+        }
+        // Try jsdelivr direct first, then proxy fallback, then raw.githubusercontent via proxy
+        let mut ok = false;
+        let candidates = {
+            let mut v = vec![(direct_client, url.clone())];
+            if let Some(ref pc) = proxy_client {
+                v.push((pc, url.clone()));
+                if let Some(slug) = tag.strip_prefix("geosite-") {
+                    v.push((
+                        pc,
+                        format!(
+                            "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-{}.srs",
+                            slug
+                        ),
+                    ));
+                } else if let Some(slug) = tag.strip_prefix("geoip-") {
+                    v.push((
+                        pc,
+                        format!(
+                            "https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/geoip-{}.srs",
+                            slug
+                        ),
+                    ));
+                }
+            }
+            v
+        };
+        for (client, u) in candidates {
+            if let Ok(resp) = client.get(&u).send().await {
+                if resp.status().is_success() {
+                    if let Ok(bytes) = resp.bytes().await {
+                        if bytes.len() > 32
+                            && crate::config::atomic_write(&path, &bytes).is_ok()
+                        {
+                            local_paths.insert(tag.clone(), path.to_string_lossy().to_string());
+                            ok = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if !ok {
+            if path.exists() && path.metadata().map(|m| m.len() > 32).unwrap_or(false) {
+                local_paths.insert(tag.clone(), path.to_string_lossy().to_string());
+            } else {
+                missing_tags.insert(tag.clone());
+                compiled
+                    .warnings
+                    .push(format!("未能缓存规则集 {}，已跳过对应规则以避免启动超时", tag));
+            }
+        }
+    }
+
+    if let Some(route) = compiled.json.get_mut("route").and_then(|v| v.as_object_mut()) {
+        if let Some(rs_arr) = route.get_mut("rule_set").and_then(|v| v.as_array_mut()) {
+            let mut updated = Vec::new();
+            for item in rs_arr.drain(..) {
+                let tag = item["tag"].as_str().unwrap_or("");
+                if let Some(p) = local_paths.get(tag) {
+                    updated.push(json!({
+                        "type": "local",
+                        "tag": tag,
+                        "format": "binary",
+                        "path": p,
+                    }));
+                }
+            }
+            *rs_arr = updated;
+        }
+        if !missing_tags.is_empty() {
+            if let Some(rules_arr) = route.get_mut("rules").and_then(|v| v.as_array_mut()) {
+                rules_arr.retain(|r| {
+                    if let Some(rs_list) = r.get("rule_set").and_then(|v| v.as_array()) {
+                        !rs_list
+                            .iter()
+                            .any(|t| t.as_str().map(|s| missing_tags.contains(s)).unwrap_or(false))
+                    } else {
+                        true
+                    }
+                });
+            }
+        }
     }
 }
