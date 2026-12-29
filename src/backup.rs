@@ -2,7 +2,7 @@ use crate::config::{now_ts, EnhancementSet, ManualNode, ProfileMeta, ProfileType
 use crate::profiles::{count_proxies, parse_manual_node_fields};
 use crate::state::AppState;
 use anyhow::{anyhow, Context, Result};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_yaml::Value as YamlValue;
 use std::collections::HashMap;
 use std::fs;
@@ -10,6 +10,142 @@ use std::io::{Cursor, Read, Write};
 use std::path::Path;
 use uuid::Uuid;
 use zip::{write::SimpleFileOptions, ZipArchive, ZipWriter};
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BackupEntry {
+    pub name: String,
+    pub size_bytes: u64,
+    pub created_at: i64,
+}
+
+pub fn create_auto_backup(
+    store: &crate::config::StoreData,
+    paths: &crate::config::DataPaths,
+    keep: usize,
+) -> Result<BackupEntry> {
+    let dir = paths.backups_dir();
+    fs::create_dir_all(&dir)?;
+
+    let now_local = chrono::Local::now();
+    let created_at = now_local.timestamp();
+    let name = format!("auto-{}.zip", now_local.format("%Y%m%d-%H%M%S"));
+    let zip_bytes = export_full_backup(store, paths)?;
+    let size_bytes = zip_bytes.len() as u64;
+    let target = dir.join(&name);
+    crate::config::atomic_write(&target, &zip_bytes)?;
+
+    let max_keep = keep.max(1);
+    let existing = list_auto_backups(paths);
+    if existing.len() > max_keep {
+        for old in &existing[max_keep..] {
+            let _ = fs::remove_file(dir.join(&old.name));
+        }
+    }
+
+    Ok(BackupEntry {
+        name,
+        size_bytes,
+        created_at,
+    })
+}
+
+pub fn list_auto_backups(paths: &crate::config::DataPaths) -> Vec<BackupEntry> {
+    let dir = paths.backups_dir();
+    let Ok(read_dir) = fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut entries = Vec::new();
+    for entry in read_dir.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if !name.starts_with("auto-") || !name.ends_with(".zip") {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        let size_bytes = meta.len();
+        let created_at = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        entries.push(BackupEntry {
+            name: name.to_string(),
+            size_bytes,
+            created_at,
+        });
+    }
+    entries.sort_by(|a, b| b.created_at.cmp(&a.created_at).then_with(|| b.name.cmp(&a.name)));
+    entries
+}
+
+pub fn delete_auto_backup(paths: &crate::config::DataPaths, name: &str) -> Result<()> {
+    if !name.starts_with("auto-")
+        || !name.ends_with(".zip")
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains("..")
+        || name.contains('\0')
+    {
+        return Err(anyhow!("invalid backup filename"));
+    }
+    let target = paths.backups_dir().join(name);
+    if !target.exists() {
+        return Err(anyhow!("backup not found: {}", name));
+    }
+    fs::remove_file(&target).with_context(|| format!("failed to delete backup {:?}", target))?;
+    Ok(())
+}
+
+pub fn spawn_backup_scheduler(state: AppState) {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(std::time::Duration::from_secs(600));
+        ticker.tick().await;
+        loop {
+            ticker.tick().await;
+            let snapshot = {
+                let store = state.store.read().await;
+                if !store.settings.auto_backup_enabled {
+                    None
+                } else {
+                    Some(store.clone())
+                }
+            };
+            let Some(store_data) = snapshot else {
+                continue;
+            };
+            let interval_secs = store_data.settings.auto_backup_interval_hours.max(1) as i64 * 3600;
+            let keep = store_data.settings.auto_backup_keep;
+            let backups = list_auto_backups(&state.paths);
+            let now = now_ts();
+            let should_backup = match backups.first() {
+                None => true,
+                Some(newest) => now.saturating_sub(newest.created_at) >= interval_secs,
+            };
+            if should_backup {
+                match create_auto_backup(&store_data, &state.paths, keep) {
+                    Ok(entry) => {
+                        tracing::info!(
+                            "auto backup created: {} ({} bytes)",
+                            entry.name,
+                            entry.size_bytes
+                        );
+                    }
+                    Err(e) => {
+                        tracing::warn!("auto backup failed: {}", e);
+                    }
+                }
+            }
+        }
+    });
+}
 
 #[derive(Debug, Deserialize)]
 struct CvProfilesYaml {

@@ -10,7 +10,7 @@ use crate::rules_engine::{
     extract_proxy_groups, inject_custom_groups, inject_rule_providers, insert_append_smart,
     is_match_rule, normalize_rule, parse_rule_parts, AnnotatedRule,
 };
-use crate::singbox_compiler::compile_clash_to_singbox;
+use crate::singbox_compiler::compile_clash_to_singbox_with_providers;
 use crate::state::AppState;
 use anyhow::{anyhow, Context, Result};
 use regex::Regex;
@@ -808,6 +808,13 @@ pub fn ensure_default_instance(store: &mut StoreData) {
         auto_start: true,
         port_bindings: Vec::new(),
         tun: store.settings.tun.clone(),
+        proxy_auth_enabled: store.settings.proxy_auth_enabled,
+        proxy_auth_username: store.settings.proxy_auth_username.clone(),
+        proxy_auth_password: store.settings.proxy_auth_password.clone(),
+        lan_allowed_ips: store.settings.lan_allowed_ips.clone(),
+        lan_disallowed_ips: store.settings.lan_disallowed_ips.clone(),
+        dns_split_cn: true,
+        fake_ip_enabled: false,
         last_warnings: Vec::new(),
     };
     store.instances.insert(0, inst);
@@ -1028,6 +1035,11 @@ pub fn apply_instance_settings_to_app(
     s.redir_enabled = inst.redir_enabled;
     s.allow_lan = inst.allow_lan;
     s.tun = inst.tun.clone();
+    s.proxy_auth_enabled = inst.proxy_auth_enabled;
+    s.proxy_auth_username = inst.proxy_auth_username.clone();
+    s.proxy_auth_password = inst.proxy_auth_password.clone();
+    s.lan_allowed_ips = inst.lan_allowed_ips.clone();
+    s.lan_disallowed_ips = inst.lan_disallowed_ips.clone();
     s
 }
 
@@ -1071,7 +1083,13 @@ pub async fn compose_instance_config(
             Ok((yaml.into_bytes(), node_count, Vec::new()))
         }
         EngineType::SingBox => {
-            let mut compiled = compile_clash_to_singbox(&doc, &inst, &settings);
+            let rule_providers = state.store.read().await.rule_providers.clone();
+            let mut compiled = compile_clash_to_singbox_with_providers(
+                &doc,
+                &inst,
+                &settings,
+                &rule_providers,
+            );
             let cache_dir = state.paths.root.join("singbox-rulesets");
             crate::singbox_compiler::localize_singbox_rulesets(
                 &mut compiled,
@@ -1438,4 +1456,78 @@ pub fn spawn_scheduler(state: AppState) {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::PortBinding;
+
+    #[test]
+    fn test_check_port_conflicts_cross_and_internal() {
+        let mut store = StoreData::default();
+        store.settings.web_port = 18088;
+        ensure_default_instance(&mut store);
+
+        let mut cand = InstanceConfig {
+            id: "inst-2".to_string(),
+            name: "测试副实例".to_string(),
+            controller_port: 19097, // conflicts with default controller
+            mixed_port: 18088,      // conflicts with web_port
+            port_bindings: vec![PortBinding {
+                id: "b1".to_string(),
+                enabled: true,
+                port: 18088, // internal duplicate
+                target: "DIRECT".to_string(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let conflicts = check_port_conflicts(&store, &cand);
+        assert!(conflicts.len() >= 3, "expected >=3 conflicts, got {:?}", conflicts);
+
+        cand.controller_port = 19098;
+        cand.mixed_port = 17900;
+        cand.port_bindings[0].port = 17901;
+        assert!(check_port_conflicts(&store, &cand).is_empty());
+    }
+
+    #[test]
+    fn test_inject_mihomo_listeners_strict_and_keep_direct() {
+        let mut doc = default_minimal_config();
+        let inst = InstanceConfig {
+            id: "default".to_string(),
+            allow_lan: true,
+            port_bindings: vec![
+                PortBinding {
+                    id: "s".to_string(),
+                    enabled: true,
+                    protocol: "mixed".to_string(),
+                    port: 17891,
+                    target: "节点选择".to_string(),
+                    mode: "strict".to_string(),
+                    username: "u".to_string(),
+                    password: "p".to_string(),
+                    ..Default::default()
+                },
+                PortBinding {
+                    id: "k".to_string(),
+                    enabled: true,
+                    protocol: "http".to_string(),
+                    port: 17892,
+                    target: "节点选择".to_string(),
+                    mode: "keep_direct".to_string(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        inject_mihomo_listeners(&mut doc, &inst);
+        let listeners = doc["listeners"].as_sequence().unwrap();
+        assert_eq!(listeners.len(), 2);
+        assert_eq!(listeners[0]["proxy"].as_str(), Some("节点选择"));
+        assert!(listeners[0]["users"].as_sequence().is_some());
+        assert_eq!(listeners[1]["rule"].as_str(), Some("port-17892-rule"));
+        assert!(doc["sub-rules"]["port-17892-rule"].as_sequence().is_some());
+    }
 }

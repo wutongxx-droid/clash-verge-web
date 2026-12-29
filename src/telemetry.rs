@@ -90,6 +90,8 @@ enum DbWrite {
     Prune {
         now: i64,
     },
+    Checkpoint,
+    Compact,
 }
 
 pub struct TelemetryHandle {
@@ -334,6 +336,16 @@ fn spawn_db_writer(db_path: PathBuf, mut rx: mpsc::UnboundedReceiver<DbWrite>) {
                             );
                         }
                     }
+                    DbWrite::Checkpoint => {
+                        if let Err(e) = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);") {
+                            tracing::warn!("telemetry WAL checkpoint failed: {}", e);
+                        }
+                    }
+                    DbWrite::Compact => {
+                        if let Err(e) = conn.execute_batch("VACUUM;") {
+                            tracing::warn!("telemetry VACUUM failed: {}", e);
+                        }
+                    }
                 }
             }
         })
@@ -554,6 +566,24 @@ impl TelemetryHandle {
             instance_id: instance_id.to_string(),
         });
     }
+
+    pub fn request_compact(&self) {
+        let _ = self.tx.send(DbWrite::Checkpoint);
+        let _ = self.tx.send(DbWrite::Compact);
+    }
+
+    pub fn db_file_sizes(&self) -> (u64, u64, u64) {
+        let size_of = |p: &Path| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+        let mut wal_os = self.db_path.as_os_str().to_os_string();
+        wal_os.push("-wal");
+        let wal_path = PathBuf::from(wal_os);
+
+        let mut shm_os = self.db_path.as_os_str().to_os_string();
+        shm_os.push("-shm");
+        let shm_path = PathBuf::from(shm_os);
+
+        (size_of(&self.db_path), size_of(&wal_path), size_of(&shm_path))
+    }
 }
 
 fn rank_from_map(map: HashMap<String, (u64, u64, usize)>) -> Vec<RankItem> {
@@ -589,9 +619,14 @@ async fn instance_controller_creds(state: &AppState, instance_id: &str) -> Optio
 pub fn spawn_prune_task(state: AppState) {
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(std::time::Duration::from_secs(300));
+        let mut ticks: u64 = 0;
         loop {
             ticker.tick().await;
             let _ = state.telemetry.tx.send(DbWrite::Prune { now: now_ts() });
+            if ticks > 0 && ticks % 12 == 0 {
+                let _ = state.telemetry.tx.send(DbWrite::Checkpoint);
+            }
+            ticks = ticks.wrapping_add(1);
         }
     });
 }

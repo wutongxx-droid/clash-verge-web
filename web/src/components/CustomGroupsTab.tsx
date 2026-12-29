@@ -105,7 +105,13 @@ export const CustomGroupsTab: React.FC<Props> = ({
     setModalOpen(true);
   };
 
+  const intervalInvalid =
+    editing.group_type !== "select" &&
+    (!Number.isFinite(Number(editing.interval)) ||
+      Number(editing.interval) < 30);
+
   const save = async () => {
+    if (intervalInvalid) return;
     setSaving(true);
     try {
       if (editing.id) {
@@ -401,61 +407,107 @@ export const CustomGroupsTab: React.FC<Props> = ({
           </div>
 
           {editing.group_type !== "select" && (
-            <div className="grid gap-3 sm:grid-cols-3">
-              <div className="sm:col-span-3">
-                <label className="mb-1 block text-xs text-slate-500">
-                  测速 URL
-                </label>
-                <input
-                  value={editing.url || "https://www.gstatic.com/generate_204"}
-                  onChange={(e) =>
-                    setEditing({ ...editing, url: e.target.value })
-                  }
-                  className="mono w-full rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-950"
-                />
-              </div>
-              <div>
-                <label className="mb-1 block text-xs text-slate-500">
-                  测速间隔（秒）
-                </label>
-                <input
-                  type="number"
-                  min={30}
-                  value={editing.interval ?? 300}
-                  onChange={(e) =>
-                    setEditing({ ...editing, interval: Number(e.target.value) })
-                  }
-                  className="w-full rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-sm dark:border-slate-700 dark:bg-slate-950"
-                />
-              </div>
-              <div>
-                <label className="mb-1 block text-xs text-slate-500">
-                  容差 tolerance（ms，防抖动）
-                </label>
-                <input
-                  type="number"
-                  min={0}
-                  value={editing.tolerance ?? 50}
-                  onChange={(e) =>
+            <div className="space-y-3">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-[11px] text-slate-500">快速预设：</span>
+                <button
+                  type="button"
+                  onClick={() =>
                     setEditing({
                       ...editing,
-                      tolerance: Number(e.target.value),
+                      interval: 60,
+                      tolerance: 30,
+                      lazy: false,
                     })
                   }
-                  className="w-full rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-sm dark:border-slate-700 dark:bg-slate-950"
-                />
+                  className="rounded-lg border border-indigo-200 bg-indigo-50 px-2.5 py-1 text-[11px] font-medium text-indigo-700 hover:bg-indigo-100 dark:border-indigo-800/70 dark:bg-indigo-950/50 dark:text-indigo-300"
+                >
+                  低延迟切换（60s / 30ms / 主动）
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setEditing({
+                      ...editing,
+                      interval: 300,
+                      tolerance: 80,
+                      lazy: true,
+                    })
+                  }
+                  className="rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 py-1 text-[11px] font-medium text-emerald-700 hover:bg-emerald-100 dark:border-emerald-800/70 dark:bg-emerald-950/50 dark:text-emerald-300"
+                >
+                  省流稳定（300s / 80ms / 懒测速）
+                </button>
               </div>
-              <div className="flex items-end pb-2">
-                <label className="flex items-center gap-2 text-xs">
+              <div className="grid gap-3 sm:grid-cols-3">
+                <div className="sm:col-span-3">
+                  <label className="mb-1 block text-xs text-slate-500">
+                    测速 URL
+                  </label>
                   <input
-                    type="checkbox"
-                    checked={editing.lazy ?? true}
+                    value={editing.url || "https://www.gstatic.com/generate_204"}
                     onChange={(e) =>
-                      setEditing({ ...editing, lazy: e.target.checked })
+                      setEditing({ ...editing, url: e.target.value })
                     }
+                    className="mono w-full rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-950"
                   />
-                  lazy 懒测速（仅使用时测速）
-                </label>
+                </div>
+                <div>
+                  <label className="mb-1 block text-xs text-slate-500">
+                    测速间隔（秒，最小 30）
+                  </label>
+                  <input
+                    type="number"
+                    min={30}
+                    value={editing.interval ?? 300}
+                    onChange={(e) =>
+                      setEditing({
+                        ...editing,
+                        interval: Number(e.target.value),
+                      })
+                    }
+                    className={`w-full rounded-xl border bg-white px-3 py-1.5 text-sm dark:bg-slate-950 ${
+                      intervalInvalid
+                        ? "border-rose-400 focus:border-rose-500 dark:border-rose-600"
+                        : "border-slate-300 dark:border-slate-700"
+                    }`}
+                  />
+                  {intervalInvalid && (
+                    <div className="mt-1 inline-flex items-center gap-1 text-[11px] text-rose-500">
+                      <AlertTriangle className="h-3 w-3 shrink-0" />
+                      测速间隔不能小于 30 秒
+                    </div>
+                  )}
+                </div>
+                <div>
+                  <label className="mb-1 block text-xs text-slate-500">
+                    容差 tolerance（ms，防抖动）
+                  </label>
+                  <input
+                    type="number"
+                    min={0}
+                    value={editing.tolerance ?? 50}
+                    onChange={(e) =>
+                      setEditing({
+                        ...editing,
+                        tolerance: Number(e.target.value),
+                      })
+                    }
+                    className="w-full rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-sm dark:border-slate-700 dark:bg-slate-950"
+                  />
+                </div>
+                <div className="flex items-end pb-2">
+                  <label className="flex items-center gap-2 text-xs">
+                    <input
+                      type="checkbox"
+                      checked={editing.lazy ?? true}
+                      onChange={(e) =>
+                        setEditing({ ...editing, lazy: e.target.checked })
+                      }
+                    />
+                    lazy 懒测速（仅使用时测速）
+                  </label>
+                </div>
               </div>
             </div>
           )}
@@ -533,7 +585,7 @@ export const CustomGroupsTab: React.FC<Props> = ({
             </button>
             <button
               onClick={save}
-              disabled={saving || !editing.name?.trim()}
+              disabled={saving || !editing.name?.trim() || intervalInvalid}
               className="rounded-xl bg-indigo-600 px-4 py-2 text-xs font-medium text-white hover:bg-indigo-700 disabled:opacity-50"
             >
               {saving ? "保存并应用中..." : "保存并应用"}

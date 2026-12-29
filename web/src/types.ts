@@ -76,6 +76,13 @@ export interface InstanceConfig {
   auto_start: boolean;
   port_bindings: PortBinding[];
   tun: TunSettings;
+  proxy_auth_enabled?: boolean;
+  proxy_auth_username?: string;
+  proxy_auth_password?: string;
+  lan_allowed_ips?: string[];
+  lan_disallowed_ips?: string[];
+  dns_split_cn?: boolean;
+  fake_ip_enabled?: boolean;
   last_warnings: string[];
   // Enriched by /api/instances
   status?: CoreStatus;
@@ -136,6 +143,36 @@ export interface AppSettings {
   theme: "light" | "dark" | "system";
   language: "zh" | "en";
   mihomo_bin: string;
+  proxy_auth_enabled?: boolean;
+  proxy_auth_username?: string;
+  proxy_auth_password?: string;
+  lan_allowed_ips?: string[];
+  lan_disallowed_ips?: string[];
+  auto_backup_enabled?: boolean;
+  auto_backup_interval_hours?: number;
+  auto_backup_keep?: number;
+}
+
+export interface BackupEntry {
+  name: string;
+  size_bytes: number;
+  created_at: number;
+}
+
+export interface TelemetryDbInfo {
+  db_bytes: number;
+  wal_bytes: number;
+  shm_bytes: number;
+  total_bytes: number;
+}
+
+export interface InstancePreviewResponse {
+  instance_id: string;
+  engine: EngineType;
+  format: "yaml" | "json";
+  content: string;
+  node_count: number;
+  warnings: string[];
 }
 
 export interface SubscriptionExtra {

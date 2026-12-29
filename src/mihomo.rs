@@ -85,6 +85,56 @@ pub fn inject_managed_settings(mut doc: YamlValue, settings: &AppSettings) -> Ya
             "127.0.0.1".to_string()
         }),
     );
+
+    // Proxy authentication
+    let auth_user = settings.proxy_auth_username.trim();
+    if settings.proxy_auth_enabled
+        && !auth_user.is_empty()
+        && !settings.proxy_auth_password.is_empty()
+    {
+        set_kv(
+            map,
+            "authentication",
+            YamlValue::Sequence(vec![YamlValue::String(format!(
+                "{}:{}",
+                auth_user, settings.proxy_auth_password
+            ))]),
+        );
+    } else {
+        map.remove(YamlValue::String("authentication".to_string()));
+    }
+
+    // LAN IP allow/disallow lists
+    let allowed_ips: Vec<YamlValue> = settings
+        .lan_allowed_ips
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(|s| YamlValue::String(s.to_string()))
+        .collect();
+    if !allowed_ips.is_empty() {
+        set_kv(map, "lan-allowed-ips", YamlValue::Sequence(allowed_ips));
+    } else {
+        map.remove(YamlValue::String("lan-allowed-ips".to_string()));
+    }
+
+    let disallowed_ips: Vec<YamlValue> = settings
+        .lan_disallowed_ips
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(|s| YamlValue::String(s.to_string()))
+        .collect();
+    if !disallowed_ips.is_empty() {
+        set_kv(
+            map,
+            "lan-disallowed-ips",
+            YamlValue::Sequence(disallowed_ips),
+        );
+    } else {
+        map.remove(YamlValue::String("lan-disallowed-ips".to_string()));
+    }
+
     set_kv(map, "mode", YamlValue::String(settings.mode.clone()));
     set_kv(
         map,
@@ -388,10 +438,6 @@ pub async fn instance_status(state: &AppState, instance_id: &str) -> CoreStatus 
     }
 }
 
-pub async fn core_status(state: &AppState) -> CoreStatus {
-    instance_status(state, "default").await
-}
-
 pub async fn stop_instance(state: &AppState, instance_id: &str) -> Result<()> {
     crate::telemetry::stop_instance_collectors(state, instance_id).await;
     let mut map = state.instances.lock().await;
@@ -413,8 +459,15 @@ pub async fn stop_all_instances(state: &AppState) {
     }
 }
 
-pub async fn stop_core(state: &AppState) -> Result<()> {
-    stop_instance(state, "default").await
+fn tail_log_lines(path: &Path, count: usize) -> String {
+    let Ok(bytes) = fs::read(path) else {
+        return String::new();
+    };
+    let start = bytes.len().saturating_sub(64 * 1024);
+    let text = String::from_utf8_lossy(&bytes[start..]);
+    let lines: Vec<&str> = text.lines().collect();
+    let skip = lines.len().saturating_sub(count);
+    lines[skip..].join("\n")
 }
 
 pub async fn start_instance_process(state: &AppState, instance_id: &str) -> Result<CoreStatus> {
@@ -495,8 +548,78 @@ pub async fn start_instance_process(state: &AppState, instance_id: &str) -> Resu
         proc.last_error = None;
     }
 
-    // Brief health wait to catch immediate crash on bad port bind etc.
-    tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+    // Readiness probe: poll /version every 150ms for up to 5 seconds (~33 attempts)
+    let probe_url = format!("http://127.0.0.1:{}/version", inst.controller_port);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut ready = false;
+    let mut attempts = 0u32;
+    while std::time::Instant::now() < deadline && attempts < 34 {
+        attempts += 1;
+        let early_exit_err = {
+            let mut map = state.instances.lock().await;
+            if let Some(proc) = map.get_mut(instance_id) {
+                if let Some(child) = proc.child.as_mut() {
+                    match child.try_wait() {
+                        Ok(Some(status)) => {
+                            let tail = tail_log_lines(&log_file, 8);
+                            let msg = if tail.trim().is_empty() {
+                                format!("{:?} exited early with {}", inst.engine, status)
+                            } else {
+                                format!(
+                                    "{:?} exited early with {}:\n{}",
+                                    inst.engine, status, tail
+                                )
+                            };
+                            proc.last_error = Some(msg.clone());
+                            proc.child = None;
+                            proc.pid = None;
+                            proc.started_at = None;
+                            Some(msg)
+                        }
+                        Ok(None) => None,
+                        Err(e) => {
+                            let msg = format!("failed to poll {:?} process: {}", inst.engine, e);
+                            proc.last_error = Some(msg.clone());
+                            Some(msg)
+                        }
+                    }
+                } else {
+                    Some(format!("{:?} process handle missing", inst.engine))
+                }
+            } else {
+                Some(format!("instance {} not tracked", instance_id))
+            }
+        };
+        if let Some(err_msg) = early_exit_err {
+            return Err(anyhow!("{}", err_msg));
+        }
+
+        let probe_res = state
+            .http_client
+            .get(&probe_url)
+            .bearer_auth(&inst.controller_secret)
+            .timeout(std::time::Duration::from_millis(400))
+            .send()
+            .await;
+        if let Ok(resp) = probe_res {
+            if resp.status().is_success() {
+                ready = true;
+                break;
+            }
+        }
+
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    }
+
+    if !ready {
+        tracing::warn!(
+            "instance {} ({:?}) did not answer /version within 5s ({} attempts); proceeding while running",
+            instance_id,
+            inst.engine,
+            attempts
+        );
+    }
+
     let st = instance_status(state, instance_id).await;
     if st.running {
         crate::telemetry::spawn_instance_collectors(state.clone(), instance_id.to_string()).await;
@@ -585,10 +708,6 @@ pub async fn reload_or_restart_instance(
 
 pub async fn start_core(state: &AppState) -> Result<CoreStatus> {
     start_instance_process(state, "default").await
-}
-
-pub async fn reload_or_restart_core(state: &AppState, yaml_bytes: &[u8]) -> Result<()> {
-    reload_or_restart_instance(state, "default", yaml_bytes, Vec::new()).await
 }
 
 pub async fn check_latest_mihomo_release(state: &AppState) -> Result<serde_json::Value> {
