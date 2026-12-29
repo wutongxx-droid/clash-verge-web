@@ -30,3 +30,23 @@ A unified, single-port Web edition inspired by **Clash Verge Rev**, built with *
 ```bash
 ./deploy/deploy.sh xiesibo@192.168.3.224
 ```
+
+## Acknowledgements / 致谢
+
+This project is an independent, unofficial Web management console inspired by and built upon the work of the open-source community:
+
+- **[Clash Verge Rev](https://github.com/clash-verge-rev/clash-verge-rev)** (GPL-3.0) — Reference for product design, profile management workflow, enhancement kit (`Merge` / `Script` / `Rules` / `Proxies` / `Groups`), and visual rules editor concepts.
+- **[Mihomo](https://github.com/MetaCubeX/mihomo)** (GPL-3.0) — The underlying proxy core used to execute rules and forward traffic.
+- **[meta-rules-dat](https://github.com/MetaCubeX/meta-rules-dat)** — Built-in rule-provider presets (`mrs` format) and GeoIP/GeoSite data files.
+- Open-source libraries powering this project: [axum](https://github.com/tokio-rs/axum), [rquickjs](https://github.com/DelSkayn/rquickjs), [rusqlite](https://github.com/rusqlite/rusqlite), [React](https://react.dev/), [Vite](https://vite.dev/), [Tailwind CSS](https://tailwindcss.com/), and [lucide-react](https://lucide.dev/).
+
+> **Disclaimer**: This project is not affiliated with, endorsed by, or maintained by the Clash Verge Rev or MetaCubeX teams.
+
+## License / 开源协议
+
+This project is licensed under the **[GNU General Public License v3.0 (GPL-3.0)](https://www.gnu.org/licenses/gpl-3.0.html)**, consistent with the upstream open-source projects it references and integrates:
+
+- `clash-verge-rev/clash-verge-rev`: GPL-3.0
+- `MetaCubeX/mihomo`: GPL-3.0
+
+You may use, modify, and redistribute this project under the terms of the GPL-3.0 license. Any derivative works must also be distributed under GPL-3.0 with appropriate attribution and license notices.
