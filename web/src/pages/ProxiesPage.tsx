@@ -1,9 +1,11 @@
 import React, { useEffect, useMemo, useState } from "react";
-import { RefreshCw, Zap, Search, ChevronDown, ChevronRight } from "lucide-react";
+import { RefreshCw, Zap, Search, ChevronDown, ChevronRight, SlidersHorizontal } from "lucide-react";
 import { api, formatBytes, formatExpire } from "../api";
 import type { ClashProvider, ClashProxy } from "../types";
 
-export const ProxiesPage: React.FC = () => {
+export const ProxiesPage: React.FC<{ onManageGroups?: () => void }> = ({
+  onManageGroups,
+}) => {
   const [proxies, setProxies] = useState<Record<string, ClashProxy>>({});
   const [providers, setProviders] = useState<Record<string, ClashProvider>>({});
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
@@ -161,6 +163,15 @@ export const ProxiesPage: React.FC = () => {
             <option value="default">默认排序</option>
             <option value="delay">按延迟排序</option>
           </select>
+          {onManageGroups && (
+            <button
+              onClick={onManageGroups}
+              className="inline-flex items-center gap-1 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:hover:bg-slate-800"
+            >
+              <SlidersHorizontal className="h-3.5 w-3.5 text-indigo-500" />
+              管理策略组
+            </button>
+          )}
           <button
             onClick={load}
             disabled={loading}

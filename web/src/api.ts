@@ -1,6 +1,10 @@
 import type {
   AppSettings,
   CoreStatus,
+  CustomGroupConfig,
+  CustomGroupItem,
+  CustomGroupPreset,
+  CustomGroupPreview,
   EnhancementSet,
   LogsHistoryResponse,
   ManualNode,
@@ -221,6 +225,35 @@ export const api = {
     }),
   deleteRuleProvider: (id: string) =>
     req<{ ok: boolean }>(`/api/rule-providers/${id}`, { method: "DELETE" }),
+
+  // Custom / Region Proxy Groups
+  listCustomGroups: () => req<CustomGroupItem[]>("/api/custom-groups"),
+  listCustomGroupPresets: () =>
+    req<CustomGroupPreset[]>("/api/custom-groups/presets"),
+  addCustomGroupPreset: (name: string) =>
+    req<CustomGroupConfig>("/api/custom-groups/presets", {
+      method: "POST",
+      body: JSON.stringify({ name }),
+    }),
+  previewCustomGroup: (group: Partial<CustomGroupConfig>) =>
+    req<CustomGroupPreview>("/api/custom-groups/preview", {
+      method: "POST",
+      body: JSON.stringify(group),
+    }),
+  createCustomGroup: (group: Partial<CustomGroupConfig>) =>
+    req<CustomGroupConfig>("/api/custom-groups", {
+      method: "POST",
+      body: JSON.stringify(group),
+    }),
+  updateCustomGroup: (id: string, group: CustomGroupConfig) =>
+    req<CustomGroupConfig>(`/api/custom-groups/${encodeURIComponent(id)}`, {
+      method: "PUT",
+      body: JSON.stringify(group),
+    }),
+  deleteCustomGroup: (id: string) =>
+    req<{ ok: boolean }>(`/api/custom-groups/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    }),
 
   // Telemetry & Logs History
   getTelemetryTraffic: (window: string) =>

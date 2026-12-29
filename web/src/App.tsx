@@ -17,6 +17,7 @@ export const App: React.FC = () => {
   const [username, setUsername] = useState("admin");
   const [page, setPage] = useState<PageId>("overview");
   const [rulesTargetId, setRulesTargetId] = useState<string | null>(null);
+  const [profilesTab, setProfilesTab] = useState<"profiles" | "nodes" | "groups">("profiles");
   const [core, setCore] = useState<CoreStatus | null>(null);
   const [settings, setSettings] = useState<AppSettings | null>(null);
   const [dark, setDark] = useState(
@@ -104,9 +105,17 @@ export const App: React.FC = () => {
           onRefreshSettings={refreshSettings}
         />
       )}
-      {page === "proxies" && <ProxiesPage />}
+      {page === "proxies" && (
+        <ProxiesPage
+          onManageGroups={() => {
+            setProfilesTab("groups");
+            setPage("profiles");
+          }}
+        />
+      )}
       {page === "profiles" && (
         <ProfilesPage
+          initialTab={profilesTab}
           onCoreChanged={refreshCore}
           onOpenRules={(profileId) => {
             setRulesTargetId(profileId);

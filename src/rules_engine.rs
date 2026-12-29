@@ -1,4 +1,4 @@
-use crate::config::RuleProviderItem;
+use crate::config::{CustomGroupConfig, RuleProviderItem};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_yaml::{Mapping, Value as YamlValue};
@@ -568,4 +568,273 @@ pub fn simulate_rules(
         confidence: "none".to_string(),
         notes,
     }
+}
+
+// --- Custom / Region Auto-Select Proxy Groups ---
+
+pub fn builtin_custom_group_presets() -> Vec<CustomGroupConfig> {
+    let mk = |name: &str, pattern: &str| CustomGroupConfig {
+        id: Uuid::new_v4().to_string(),
+        name: name.to_string(),
+        enabled: true,
+        group_type: "url-test".to_string(),
+        pattern: pattern.to_string(),
+        exclude: "(?i)(剩余流量|套餐到期|官网|失联|防丢|过期|到期|流量|重置|地址|群组|通知|客服)".to_string(),
+        is_regex: false,
+        url: "https://www.gstatic.com/generate_204".to_string(),
+        interval: 300,
+        tolerance: 50,
+        lazy: true,
+        inject_into_select: true,
+    };
+    vec![
+        mk("🇭🇰 香港自动", "香港, HK, Hong Kong, HongKong, 🇭🇰"),
+        mk("🇸🇬 新加坡自动", "新加坡, SG, Singapore, 狮城, 🇸🇬"),
+        mk("🇯🇵 日本自动", "日本, JP, Japan, 东京, 大阪, 🇯🇵"),
+        mk("🇹🇼 台湾自动", "台湾, TW, Taiwan, 台北, 🇹🇼"),
+        mk("🇺🇸 美国自动", "美国, US, USA, United States, 🇺🇸"),
+        mk("🇰🇷 韩国自动", "韩国, KR, Korea, 首尔, 🇰🇷"),
+    ]
+}
+
+fn build_pattern_matcher(pattern: &str, is_regex: bool) -> Result<Option<Regex>, String> {
+    let trimmed = pattern.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if is_regex {
+        let re_str = if trimmed.starts_with("(?") {
+            trimmed.to_string()
+        } else {
+            format!("(?i){}", trimmed)
+        };
+        Regex::new(&re_str)
+            .map(Some)
+            .map_err(|e| format!("正则语法错误: {}", e))
+    } else {
+        let parts: Vec<String> = trimmed
+            .split(|c| c == ',' || c == '，' || c == '|' || c == '\n')
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(regex::escape)
+            .collect();
+        if parts.is_empty() {
+            return Ok(None);
+        }
+        let expr = format!("(?i)({})", parts.join("|"));
+        Regex::new(&expr)
+            .map(Some)
+            .map_err(|e| format!("关键词编译失败: {}", e))
+    }
+}
+
+pub fn extract_proxy_names(doc: &YamlValue) -> Vec<String> {
+    let mut names = Vec::new();
+    if let Some(seq) = doc
+        .as_mapping()
+        .and_then(|m| m.get(YamlValue::String("proxies".to_string())))
+        .and_then(|v| v.as_sequence())
+    {
+        for item in seq {
+            if let Some(name) = item
+                .as_mapping()
+                .and_then(|m| m.get(YamlValue::String("name".to_string())))
+                .and_then(|v| v.as_str())
+            {
+                names.push(name.to_string());
+            }
+        }
+    }
+    names
+}
+
+pub fn match_nodes_for_group(
+    group: &CustomGroupConfig,
+    all_nodes: &[String],
+) -> Result<Vec<String>, String> {
+    let include_re = build_pattern_matcher(&group.pattern, group.is_regex)?;
+    // Exclude supports either plain keywords or regex (if starts with "(?")
+    let exclude_is_regex = group.is_regex || group.exclude.trim().starts_with("(?");
+    let exclude_re = build_pattern_matcher(&group.exclude, exclude_is_regex)?;
+
+    let matched = all_nodes
+        .iter()
+        .filter(|name| {
+            let inc_ok = match &include_re {
+                Some(re) => re.is_match(name),
+                None => true,
+            };
+            if !inc_ok {
+                return false;
+            }
+            if let Some(re) = &exclude_re {
+                if re.is_match(name) {
+                    return false;
+                }
+            }
+            true
+        })
+        .cloned()
+        .collect();
+    Ok(matched)
+}
+
+pub fn inject_custom_groups(doc: &mut YamlValue, custom_groups: &[CustomGroupConfig]) {
+    if custom_groups.is_empty() {
+        return;
+    }
+    let all_nodes = extract_proxy_names(doc);
+    if all_nodes.is_empty() {
+        return;
+    }
+    if !doc.is_mapping() {
+        *doc = YamlValue::Mapping(Mapping::new());
+    }
+    let map = doc.as_mapping_mut().unwrap();
+    let mut groups_seq = map
+        .get(YamlValue::String("proxy-groups".to_string()))
+        .and_then(|v| v.as_sequence().cloned())
+        .unwrap_or_default();
+
+    let mut injected_for_select: Vec<String> = Vec::new();
+    let mut created_groups: Vec<YamlValue> = Vec::new();
+
+    for cg in custom_groups {
+        if !cg.enabled || cg.name.trim().is_empty() {
+            continue;
+        }
+        let Ok(matched) = match_nodes_for_group(cg, &all_nodes) else {
+            continue;
+        };
+        // Skip empty groups so mihomo -t stays clean and 手动选择 isn't polluted
+        if matched.is_empty() {
+            continue;
+        }
+        // Avoid duplicating an existing group with the exact same name
+        groups_seq.retain(|g| {
+            g.as_mapping()
+                .and_then(|m| m.get(YamlValue::String("name".to_string())))
+                .and_then(|v| v.as_str())
+                != Some(cg.name.as_str())
+        });
+
+        let gtype = match cg.group_type.as_str() {
+            "url-test" | "fallback" | "load-balance" | "select" => cg.group_type.as_str(),
+            _ => "url-test",
+        };
+        let mut g = Mapping::new();
+        g.insert(
+            YamlValue::String("name".to_string()),
+            YamlValue::String(cg.name.clone()),
+        );
+        g.insert(
+            YamlValue::String("type".to_string()),
+            YamlValue::String(gtype.to_string()),
+        );
+        g.insert(
+            YamlValue::String("proxies".to_string()),
+            YamlValue::Sequence(matched.into_iter().map(YamlValue::String).collect()),
+        );
+        if gtype != "select" {
+            let url = if cg.url.trim().is_empty() {
+                "https://www.gstatic.com/generate_204"
+            } else {
+                cg.url.trim()
+            };
+            g.insert(
+                YamlValue::String("url".to_string()),
+                YamlValue::String(url.to_string()),
+            );
+            g.insert(
+                YamlValue::String("interval".to_string()),
+                YamlValue::Number(cg.interval.max(30).into()),
+            );
+            g.insert(
+                YamlValue::String("lazy".to_string()),
+                YamlValue::Bool(cg.lazy),
+            );
+            if gtype == "url-test" && cg.tolerance > 0 {
+                g.insert(
+                    YamlValue::String("tolerance".to_string()),
+                    YamlValue::Number(cg.tolerance.into()),
+                );
+            }
+        }
+        created_groups.push(YamlValue::Mapping(g));
+        if cg.inject_into_select {
+            injected_for_select.push(cg.name.clone());
+        }
+    }
+
+    if created_groups.is_empty() {
+        return;
+    }
+
+    // Inject names into "手动选择" (or first select group) near the top
+    if !injected_for_select.is_empty() {
+        let target_idx = groups_seq
+            .iter()
+            .position(|g| {
+                g.as_mapping()
+                    .and_then(|m| m.get(YamlValue::String("name".to_string())))
+                    .and_then(|v| v.as_str())
+                    == Some("手动选择")
+            })
+            .or_else(|| {
+                groups_seq.iter().position(|g| {
+                    g.as_mapping()
+                        .and_then(|m| m.get(YamlValue::String("type".to_string())))
+                        .and_then(|v| v.as_str())
+                        == Some("select")
+                })
+            });
+
+        if let Some(idx) = target_idx {
+            if let Some(sel_map) = groups_seq[idx].as_mapping_mut() {
+                let mut plist = sel_map
+                    .get(YamlValue::String("proxies".to_string()))
+                    .and_then(|v| v.as_sequence().cloned())
+                    .unwrap_or_default();
+                let mut to_add = Vec::new();
+                for name in &injected_for_select {
+                    if !plist.iter().any(|v| v.as_str() == Some(name.as_str())) {
+                        to_add.push(YamlValue::String(name.clone()));
+                    }
+                }
+                if !to_add.is_empty() {
+                    let insert_pos = plist
+                        .iter()
+                        .position(|v| v.as_str() == Some("DIRECT"))
+                        .unwrap_or(0);
+                    let tail = plist.split_off(insert_pos);
+                    plist.extend(to_add);
+                    plist.extend(tail);
+                    sel_map.insert(
+                        YamlValue::String("proxies".to_string()),
+                        YamlValue::Sequence(plist),
+                    );
+                }
+            }
+        }
+    }
+
+    // Place custom groups right after primary select group (or at end if none)
+    let insert_at = groups_seq
+        .iter()
+        .position(|g| {
+            g.as_mapping()
+                .and_then(|m| m.get(YamlValue::String("name".to_string())))
+                .and_then(|v| v.as_str())
+                == Some("手动选择")
+        })
+        .map(|i| i + 1)
+        .unwrap_or(groups_seq.len());
+    let tail = groups_seq.split_off(insert_at);
+    groups_seq.extend(created_groups);
+    groups_seq.extend(tail);
+
+    map.insert(
+        YamlValue::String("proxy-groups".to_string()),
+        YamlValue::Sequence(groups_seq),
+    );
 }

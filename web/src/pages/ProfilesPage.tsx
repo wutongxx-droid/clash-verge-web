@@ -30,6 +30,7 @@ import type {
 } from "../types";
 import { Modal } from "../components/Modal";
 import { CodeEditor } from "../components/CodeEditor";
+import { CustomGroupsTab } from "../components/CustomGroupsTab";
 
 const ENH_TABS: { key: keyof EnhancementSet; label: string; hint: string }[] = [
   { key: "merge", label: "Merge (YAML)", hint: "深度合并到最终配置中" },
@@ -64,14 +65,22 @@ const DEFAULT_COLLECTION: CollectionConfig = {
     "(?i)(剩余流量|套餐到期|官网|失联|防丢|过期|到期|流量|重置|地址|群组|通知|客服)",
   test_url: "https://www.gstatic.com/generate_204",
   test_interval: 300,
+  test_tolerance: 50,
+  test_lazy: true,
   default_match_group: "手动选择",
 };
 
 export const ProfilesPage: React.FC<{
+  initialTab?: "profiles" | "nodes" | "groups";
   onCoreChanged: () => void;
   onOpenRules?: (profileId: string) => void;
-}> = ({ onCoreChanged, onOpenRules }) => {
-  const [tab, setTab] = useState<"profiles" | "nodes">("profiles");
+}> = ({ initialTab, onCoreChanged, onOpenRules }) => {
+  const [tab, setTab] = useState<"profiles" | "nodes" | "groups">(
+    initialTab || "profiles"
+  );
+  useEffect(() => {
+    if (initialTab) setTab(initialTab);
+  }, [initialTab]);
   const [profiles, setProfiles] = useState<ProfileMeta[]>([]);
   const [activeId, setActiveId] = useState<string | null>(null);
   const [nodes, setNodes] = useState<ManualNode[]>([]);
@@ -328,6 +337,16 @@ export const ProfilesPage: React.FC<{
             >
               自建节点池 ({nodes.length})
             </button>
+            <button
+              onClick={() => setTab("groups")}
+              className={`rounded-lg px-3 py-1 text-xs font-medium transition ${
+                tab === "groups"
+                  ? "bg-indigo-600 text-white"
+                  : "text-slate-600 dark:text-slate-300"
+              }`}
+            >
+              策略组
+            </button>
           </div>
         </div>
 
@@ -346,7 +365,9 @@ export const ProfilesPage: React.FC<{
             <Upload className="h-3.5 w-3.5 text-emerald-500" />
             导入 Verge
           </button>
-          {tab === "profiles" ? (
+          {tab === "groups" ? (
+        <CustomGroupsTab onCoreChanged={onCoreChanged} onNotify={notify} />
+      ) : tab === "profiles" ? (
             <>
               <button
                 onClick={() => openNewProfile("remote")}
@@ -397,7 +418,9 @@ export const ProfilesPage: React.FC<{
         </div>
       )}
 
-      {tab === "profiles" ? (
+      {tab === "groups" ? (
+        <CustomGroupsTab onCoreChanged={onCoreChanged} onNotify={notify} />
+      ) : tab === "profiles" ? (
         profiles.length === 0 ? (
           <div className="rounded-2xl border border-dashed border-slate-300 bg-white p-12 text-center dark:border-slate-700 dark:bg-slate-900">
             <Layers className="mx-auto mb-3 h-8 w-8 text-slate-300" />
@@ -876,28 +899,68 @@ export const ProfilesPage: React.FC<{
                   />
                 </div>
               </div>
-              <div>
-                <label className="mb-1 block text-[11px] text-slate-600 dark:text-slate-300">
-                  默认兜底策略组（MATCH）
-                </label>
-                <select
-                  value={editingProfile.collection.default_match_group}
-                  onChange={(e) =>
-                    setEditingProfile({
-                      ...editingProfile,
-                      collection: {
-                        ...editingProfile.collection!,
-                        default_match_group: e.target.value,
-                      },
-                    })
-                  }
-                  className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-950"
-                >
-                  <option value="手动选择">手动选择</option>
-                  <option value="自动选择">自动选择</option>
-                  <option value="负载均衡">负载均衡</option>
-                  <option value="故障转移">故障转移</option>
-                </select>
+              <div className="grid gap-3 sm:grid-cols-3">
+                <div>
+                  <label className="mb-1 block text-[11px] text-slate-600 dark:text-slate-300">
+                    默认兜底策略组（MATCH）
+                  </label>
+                  <select
+                    value={editingProfile.collection.default_match_group}
+                    onChange={(e) =>
+                      setEditingProfile({
+                        ...editingProfile,
+                        collection: {
+                          ...editingProfile.collection!,
+                          default_match_group: e.target.value,
+                        },
+                      })
+                    }
+                    className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-950"
+                  >
+                    <option value="手动选择">手动选择</option>
+                    <option value="自动选择">自动选择</option>
+                    <option value="负载均衡">负载均衡</option>
+                    <option value="故障转移">故障转移</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="mb-1 block text-[11px] text-slate-600 dark:text-slate-300">
+                    测速容差 tolerance（ms）
+                  </label>
+                  <input
+                    type="number"
+                    min={0}
+                    value={editingProfile.collection.test_tolerance ?? 50}
+                    onChange={(e) =>
+                      setEditingProfile({
+                        ...editingProfile,
+                        collection: {
+                          ...editingProfile.collection!,
+                          test_tolerance: Number(e.target.value),
+                        },
+                      })
+                    }
+                    className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-950"
+                  />
+                </div>
+                <div className="flex items-end pb-1.5">
+                  <label className="flex items-center gap-1.5 text-[11px]">
+                    <input
+                      type="checkbox"
+                      checked={editingProfile.collection.test_lazy ?? true}
+                      onChange={(e) =>
+                        setEditingProfile({
+                          ...editingProfile,
+                          collection: {
+                            ...editingProfile.collection!,
+                            test_lazy: e.target.checked,
+                          },
+                        })
+                      }
+                    />
+                    lazy 懒测速
+                  </label>
+                </div>
               </div>
             </div>
           )}

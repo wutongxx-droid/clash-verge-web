@@ -5,8 +5,8 @@ use crate::config::{
 use crate::js_engine::run_script;
 use crate::mihomo::{default_minimal_config, inject_managed_settings, reload_or_restart_core};
 use crate::rules_engine::{
-    extract_proxy_groups, inject_rule_providers, insert_append_smart, is_match_rule,
-    normalize_rule, parse_rule_parts, AnnotatedRule,
+    extract_proxy_groups, inject_custom_groups, inject_rule_providers, insert_append_smart,
+    is_match_rule, normalize_rule, parse_rule_parts, AnnotatedRule,
 };
 use crate::state::AppState;
 use anyhow::{anyhow, Context, Result};
@@ -346,6 +346,16 @@ pub fn build_collection_yaml(
                 YamlValue::String("interval".to_string()),
                 YamlValue::Number(interval.into()),
             );
+            g.insert(
+                YamlValue::String("lazy".to_string()),
+                YamlValue::Bool(cfg.test_lazy),
+            );
+            if gtype == "url-test" && cfg.test_tolerance > 0 {
+                g.insert(
+                    YamlValue::String("tolerance".to_string()),
+                    YamlValue::Number(cfg.test_tolerance.into()),
+                );
+            }
         }
         YamlValue::Mapping(g)
     };
@@ -454,7 +464,11 @@ pub async fn compose_profile_yaml(state: &AppState, profile_id: &str) -> Result<
 
     let final_doc = inject_managed_settings(enhanced, &settings);
     let mut final_doc = final_doc;
-    let rp_list = state.store.read().await.rule_providers.clone();
+    let (rp_list, cg_list) = {
+        let store = state.store.read().await;
+        (store.rule_providers.clone(), store.custom_groups.clone())
+    };
+    inject_custom_groups(&mut final_doc, &cg_list);
     inject_rule_providers(&mut final_doc, &rp_list);
     Ok((final_doc, node_count))
 }

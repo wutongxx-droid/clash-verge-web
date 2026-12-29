@@ -4,8 +4,8 @@ use crate::auth::{
 };
 use crate::backup::{export_full_backup, import_clash_verge_dir, import_clash_verge_zip, import_full_backup};
 use crate::config::{
-    AppSettings, CollectionConfig, EnhancementSet, ManualNode, ProfileMeta, ProfileType,
-    RuleProviderItem,
+    AppSettings, CollectionConfig, CustomGroupConfig, EnhancementSet, ManualNode, ProfileMeta,
+    ProfileType, RuleProviderItem,
 };
 use crate::mihomo::{
     check_latest_mihomo_release, core_status, rollback_mihomo_binary, start_core, stop_core,
@@ -15,7 +15,10 @@ use crate::profiles::{
     activate_profile, apply_rule_template, compose_profile_yaml, count_proxies, get_rules_detail,
     parse_manual_node_fields, reapply_active_profile, refresh_profile, set_profile_match_group,
 };
-use crate::rules_engine::{builtin_rule_provider_presets, simulate_rules};
+use crate::rules_engine::{
+    builtin_custom_group_presets, builtin_rule_provider_presets, extract_proxy_names,
+    match_nodes_for_group, simulate_rules,
+};
 use crate::proxy_api::{proxy_http, proxy_ws};
 use crate::state::AppState;
 use axum::{
@@ -97,6 +100,20 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/rule-providers/:id",
             put(update_rule_provider).delete(delete_rule_provider),
+        )
+        // Custom proxy groups (region / keyword auto-select)
+        .route(
+            "/custom-groups",
+            get(list_custom_groups).post(create_custom_group),
+        )
+        .route(
+            "/custom-groups/presets",
+            get(list_custom_group_presets).post(add_custom_group_preset),
+        )
+        .route("/custom-groups/preview", post(preview_custom_group))
+        .route(
+            "/custom-groups/:id",
+            put(update_custom_group).delete(delete_custom_group),
         )
         // Manual nodes
         .route("/manual-nodes", get(list_manual_nodes).post(create_manual_node))
@@ -852,6 +869,189 @@ async fn delete_rule_provider(
     {
         let mut store = state.store.write().await;
         store.rule_providers.retain(|p| p.id != id);
+        if let Err(e) = state.paths.save_store(&store) {
+            return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e);
+        }
+    }
+    let _ = reapply_active_profile(&state).await;
+    Json(serde_json::json!({ "ok": true })).into_response()
+}
+
+// --- Custom Proxy Groups (region / keyword auto-select) ---
+
+async fn active_base_proxy_names(state: &AppState) -> Vec<String> {
+    let active_id = state.store.read().await.active_profile_id.clone();
+    let Some(aid) = active_id else {
+        return Vec::new();
+    };
+    let Ok((doc, _)) = compose_profile_yaml(state, &aid).await else {
+        return Vec::new();
+    };
+    extract_proxy_names(&doc)
+}
+
+async fn list_custom_groups(State(state): State<AppState>) -> impl IntoResponse {
+    let groups = state.store.read().await.custom_groups.clone();
+    let all_nodes = active_base_proxy_names(&state).await;
+    let list: Vec<_> = groups
+        .into_iter()
+        .map(|g| {
+            let match_res = match_nodes_for_group(&g, &all_nodes);
+            let (matched_nodes, match_error) = match match_res {
+                Ok(n) => (n, None),
+                Err(e) => (Vec::new(), Some(e)),
+            };
+            let match_count = matched_nodes.len();
+            serde_json::json!({
+                "group": g,
+                "match_count": match_count,
+                "matched_nodes": matched_nodes,
+                "skipped_empty": match_count == 0,
+                "match_error": match_error,
+            })
+        })
+        .collect();
+    Json(list)
+}
+
+async fn list_custom_group_presets(State(state): State<AppState>) -> impl IntoResponse {
+    let presets = builtin_custom_group_presets();
+    let all_nodes = active_base_proxy_names(&state).await;
+    let list: Vec<_> = presets
+        .into_iter()
+        .map(|p| {
+            let count = match_nodes_for_group(&p, &all_nodes)
+                .map(|v| v.len())
+                .unwrap_or(0);
+            serde_json::json!({
+                "preset": p,
+                "match_count": count,
+            })
+        })
+        .collect();
+    Json(list)
+}
+
+#[derive(Deserialize)]
+struct AddGroupPresetReq {
+    name: String,
+}
+
+async fn add_custom_group_preset(
+    State(state): State<AppState>,
+    Json(req): Json<AddGroupPresetReq>,
+) -> Response {
+    let presets = builtin_custom_group_presets();
+    let Some(preset) = presets.into_iter().find(|p| p.name == req.name) else {
+        return err_resp(StatusCode::NOT_FOUND, "preset not found");
+    };
+    let created = {
+        let mut store = state.store.write().await;
+        if let Some(existing) = store.custom_groups.iter().find(|g| g.name == preset.name) {
+            return Json(existing.clone()).into_response();
+        }
+        store.custom_groups.push(preset.clone());
+        if let Err(e) = state.paths.save_store(&store) {
+            return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e);
+        }
+        preset
+    };
+    let _ = reapply_active_profile(&state).await;
+    Json(created).into_response()
+}
+
+async fn preview_custom_group(
+    State(state): State<AppState>,
+    Json(group): Json<CustomGroupConfig>,
+) -> Response {
+    let all_nodes = active_base_proxy_names(&state).await;
+    match match_nodes_for_group(&group, &all_nodes) {
+        Ok(matched) => Json(serde_json::json!({
+            "match_count": matched.len(),
+            "matched_nodes": matched,
+            "skipped_empty": matched.is_empty(),
+            "total_nodes": all_nodes.len(),
+        }))
+        .into_response(),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+async fn create_custom_group(
+    State(state): State<AppState>,
+    Json(mut group): Json<CustomGroupConfig>,
+) -> Response {
+    group.name = group.name.trim().to_string();
+    if group.name.is_empty() {
+        return err_resp(StatusCode::BAD_REQUEST, "策略组名称不能为空");
+    }
+    // Validate regex/pattern early
+    if let Err(e) = match_nodes_for_group(&group, &[]) {
+        return err_resp(StatusCode::BAD_REQUEST, e);
+    }
+    group.id = Uuid::new_v4().to_string();
+    {
+        let mut store = state.store.write().await;
+        if store.custom_groups.iter().any(|g| g.name == group.name) {
+            return err_resp(StatusCode::BAD_REQUEST, "同名策略组已存在");
+        }
+        store.custom_groups.push(group.clone());
+        if let Err(e) = state.paths.save_store(&store) {
+            return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e);
+        }
+    }
+    if let Err(e) = reapply_active_profile(&state).await {
+        return err_resp(StatusCode::BAD_REQUEST, format!("应用失败: {}", e));
+    }
+    Json(group).into_response()
+}
+
+async fn update_custom_group(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(incoming): Json<CustomGroupConfig>,
+) -> Response {
+    if incoming.name.trim().is_empty() {
+        return err_resp(StatusCode::BAD_REQUEST, "策略组名称不能为空");
+    }
+    if let Err(e) = match_nodes_for_group(&incoming, &[]) {
+        return err_resp(StatusCode::BAD_REQUEST, e);
+    }
+    let updated = {
+        let mut store = state.store.write().await;
+        let Some(g) = store.custom_groups.iter_mut().find(|g| g.id == id) else {
+            return err_resp(StatusCode::NOT_FOUND, "custom group not found");
+        };
+        g.name = incoming.name.trim().to_string();
+        g.enabled = incoming.enabled;
+        g.group_type = incoming.group_type;
+        g.pattern = incoming.pattern;
+        g.exclude = incoming.exclude;
+        g.is_regex = incoming.is_regex;
+        g.url = incoming.url;
+        g.interval = incoming.interval.max(30);
+        g.tolerance = incoming.tolerance;
+        g.lazy = incoming.lazy;
+        g.inject_into_select = incoming.inject_into_select;
+        let cloned = g.clone();
+        if let Err(e) = state.paths.save_store(&store) {
+            return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e);
+        }
+        cloned
+    };
+    if let Err(e) = reapply_active_profile(&state).await {
+        return err_resp(StatusCode::BAD_REQUEST, format!("应用失败: {}", e));
+    }
+    Json(updated).into_response()
+}
+
+async fn delete_custom_group(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    {
+        let mut store = state.store.write().await;
+        store.custom_groups.retain(|g| g.id != id);
         if let Err(e) = state.paths.save_store(&store) {
             return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e);
         }

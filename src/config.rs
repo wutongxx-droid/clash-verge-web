@@ -219,6 +219,8 @@ pub struct CollectionConfig {
     pub exclude_regex: String,
     pub test_url: String,
     pub test_interval: u64,
+    pub test_tolerance: u64,
+    pub test_lazy: bool,
     pub default_match_group: String,
 }
 
@@ -232,6 +234,8 @@ impl Default for CollectionConfig {
             exclude_regex: "(?i)(剩余流量|套餐到期|官网|失联|防丢|过期|到期|流量|重置|地址|群组|通知|客服)".to_string(),
             test_url: "https://www.gstatic.com/generate_204".to_string(),
             test_interval: 300,
+            test_tolerance: 50,
+            test_lazy: true,
             default_match_group: "手动选择".to_string(),
         }
     }
@@ -342,12 +346,49 @@ impl Default for RuleProviderItem {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
+pub struct CustomGroupConfig {
+    pub id: String,
+    pub name: String,
+    pub enabled: bool,
+    pub group_type: String, // url-test | fallback | load-balance | select
+    pub pattern: String,
+    pub exclude: String,
+    pub is_regex: bool,
+    pub url: String,
+    pub interval: u64,
+    pub tolerance: u64,
+    pub lazy: bool,
+    pub inject_into_select: bool,
+}
+
+impl Default for CustomGroupConfig {
+    fn default() -> Self {
+        Self {
+            id: Uuid::new_v4().to_string(),
+            name: String::new(),
+            enabled: true,
+            group_type: "url-test".to_string(),
+            pattern: String::new(),
+            exclude: String::new(),
+            is_regex: false,
+            url: "https://www.gstatic.com/generate_204".to_string(),
+            interval: 300,
+            tolerance: 50,
+            lazy: true,
+            inject_into_select: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct StoreData {
     pub settings: AppSettings,
     pub active_profile_id: Option<String>,
     pub profiles: Vec<ProfileMeta>,
     pub manual_nodes: Vec<ManualNode>,
     pub rule_providers: Vec<RuleProviderItem>,
+    pub custom_groups: Vec<CustomGroupConfig>,
     pub global_enhancements: EnhancementSet,
 }
 
@@ -359,6 +400,7 @@ impl Default for StoreData {
             profiles: Vec::new(),
             manual_nodes: Vec::new(),
             rule_providers: Vec::new(),
+            custom_groups: Vec::new(),
             global_enhancements: EnhancementSet::with_defaults(),
         }
     }

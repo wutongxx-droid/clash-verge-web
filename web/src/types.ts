@@ -89,7 +89,44 @@ export interface CollectionConfig {
   exclude_regex: string;
   test_url: string;
   test_interval: number;
+  test_tolerance: number;
+  test_lazy: boolean;
   default_match_group: string;
+}
+
+export interface CustomGroupConfig {
+  id: string;
+  name: string;
+  enabled: boolean;
+  group_type: "url-test" | "fallback" | "load-balance" | "select" | string;
+  pattern: string;
+  exclude: string;
+  is_regex: boolean;
+  url: string;
+  interval: number;
+  tolerance: number;
+  lazy: boolean;
+  inject_into_select: boolean;
+}
+
+export interface CustomGroupItem {
+  group: CustomGroupConfig;
+  match_count: number;
+  matched_nodes: string[];
+  skipped_empty: boolean;
+  match_error: string | null;
+}
+
+export interface CustomGroupPreset {
+  preset: CustomGroupConfig;
+  match_count: number;
+}
+
+export interface CustomGroupPreview {
+  match_count: number;
+  matched_nodes: string[];
+  skipped_empty: boolean;
+  total_nodes: number;
 }
 
 export interface ProfileMeta {
