@@ -93,9 +93,10 @@ async fn main() -> Result<()> {
         }
     }
 
-    // Start background auto-update scheduler & telemetry pruning
+    // Start background auto-update scheduler, telemetry pruning & auto-backup scheduler
     spawn_scheduler(state.clone());
     telemetry::spawn_prune_task(state.clone());
+    backup::spawn_backup_scheduler(state.clone());
 
     let app = build_router(state.clone());
     let addr: SocketAddr = format!("{}:{}", web_bind, web_port).parse()?;

@@ -1,5 +1,6 @@
 import type {
   AppSettings,
+  BackupEntry,
   CoreStatus,
   CustomGroupConfig,
   CustomGroupItem,
@@ -8,6 +9,7 @@ import type {
   EngineType,
   EnhancementSet,
   InstanceConfig,
+  InstancePreviewResponse,
   KernelEntry,
   KernelReleaseItem,
   LogsHistoryResponse,
@@ -17,6 +19,7 @@ import type {
   RulesDetailResponse,
   RuleTestResult,
   SessionInfo,
+  TelemetryDbInfo,
   TelemetrySummary,
   TrafficWindowResponse,
 } from "./types";
@@ -169,6 +172,10 @@ export const api = {
     req<CoreStatus>(`/api/instances/${encodeURIComponent(id)}/restart`, {
       method: "POST",
     }),
+  previewInstance: (id: string) =>
+    req<InstancePreviewResponse>(
+      `/api/instances/${encodeURIComponent(id)}/preview`
+    ),
 
   // Settings
   getSettings: () => req<AppSettings>("/api/settings"),
@@ -235,6 +242,13 @@ export const api = {
     req<{ ok: boolean }>(`/api/manual-nodes/${id}`, { method: "DELETE" }),
 
   // Backup & Import
+  listAutoBackups: () => req<BackupEntry[]>("/api/backup/auto"),
+  runAutoBackup: () =>
+    req<BackupEntry>("/api/backup/auto/run", { method: "POST" }),
+  deleteAutoBackup: (name: string) =>
+    req<{ ok: boolean }>(`/api/backup/auto/${encodeURIComponent(name)}`, {
+      method: "DELETE",
+    }),
   importFullBackup: (file: File) => {
     const fd = new FormData();
     fd.append("file", file);
@@ -345,6 +359,11 @@ export const api = {
     ),
   getTelemetrySummary: (instanceId?: string) =>
     req<TelemetrySummary>(withInst("/api/telemetry/summary", instanceId)),
+  telemetryDbInfo: () => req<TelemetryDbInfo>("/api/telemetry/db-info"),
+  compactTelemetry: () =>
+    req<{ ok: boolean; info: TelemetryDbInfo }>("/api/telemetry/compact", {
+      method: "POST",
+    }),
   getLogsHistory: (params: {
     source?: string;
     level?: string;

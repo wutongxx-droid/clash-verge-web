@@ -127,6 +127,14 @@ pub struct AppSettings {
     pub theme: String,
     pub language: String,
     pub mihomo_bin: String,
+    pub proxy_auth_enabled: bool,
+    pub proxy_auth_username: String,
+    pub proxy_auth_password: String,
+    pub lan_allowed_ips: Vec<String>,
+    pub lan_disallowed_ips: Vec<String>,
+    pub auto_backup_enabled: bool,
+    pub auto_backup_interval_hours: u64,
+    pub auto_backup_keep: usize,
 }
 
 impl Default for AppSettings {
@@ -160,6 +168,14 @@ impl Default for AppSettings {
             theme: "system".to_string(),
             language: "zh".to_string(),
             mihomo_bin: "/opt/clash-verge-web/bin/mihomo".to_string(),
+            proxy_auth_enabled: false,
+            proxy_auth_username: String::new(),
+            proxy_auth_password: String::new(),
+            lan_allowed_ips: Vec::new(),
+            lan_disallowed_ips: Vec::new(),
+            auto_backup_enabled: false,
+            auto_backup_interval_hours: 24,
+            auto_backup_keep: 7,
         }
     }
 }
@@ -472,6 +488,13 @@ pub struct InstanceConfig {
     pub auto_start: bool,
     pub port_bindings: Vec<PortBinding>,
     pub tun: TunSettings,
+    pub proxy_auth_enabled: bool,
+    pub proxy_auth_username: String,
+    pub proxy_auth_password: String,
+    pub lan_allowed_ips: Vec<String>,
+    pub lan_disallowed_ips: Vec<String>,
+    pub dns_split_cn: bool,
+    pub fake_ip_enabled: bool,
     pub last_warnings: Vec<String>,
 }
 
@@ -496,6 +519,13 @@ impl Default for InstanceConfig {
             auto_start: true,
             port_bindings: Vec::new(),
             tun: TunSettings::default(),
+            proxy_auth_enabled: false,
+            proxy_auth_username: String::new(),
+            proxy_auth_password: String::new(),
+            lan_allowed_ips: Vec::new(),
+            lan_disallowed_ips: Vec::new(),
+            dns_split_cn: true,
+            fake_ip_enabled: false,
             last_warnings: Vec::new(),
         }
     }
@@ -623,8 +653,8 @@ impl DataPaths {
         self.instance_home(instance_id).join(fname)
     }
 
-    pub fn active_config(&self) -> PathBuf {
-        self.mihomo_home().join("config.yaml")
+    pub fn backups_dir(&self) -> PathBuf {
+        self.root.join("backups")
     }
 
     pub fn load_store(&self) -> Result<StoreData> {
@@ -700,4 +730,57 @@ impl DataPaths {
 
 pub fn now_ts() -> i64 {
     chrono::Utc::now().timestamp()
+}
+
+pub fn validate_cidr(raw: &str) -> Result<()> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return Err(anyhow::anyhow!("CIDR 不能为空"));
+    }
+    let Some((ip_str, prefix_str)) = s.split_once('/') else {
+        return Err(anyhow::anyhow!("CIDR 格式无效（缺少 /前缀）: {}", s));
+    };
+    let ip: std::net::IpAddr = ip_str
+        .parse()
+        .map_err(|_| anyhow::anyhow!("IP 地址无效: {}", s))?;
+    let prefix: u8 = prefix_str
+        .parse()
+        .map_err(|_| anyhow::anyhow!("CIDR 前缀无效: {}", s))?;
+    let max_bits = match ip {
+        std::net::IpAddr::V4(_) => 32,
+        std::net::IpAddr::V6(_) => 128,
+    };
+    if prefix > max_bits {
+        return Err(anyhow::anyhow!("CIDR 前缀超出范围 (0-{}): {}", max_bits, s));
+    }
+    Ok(())
+}
+
+pub fn validate_cidr_list(items: &[String]) -> Result<()> {
+    for raw in items {
+        let s = raw.trim();
+        if s.is_empty() {
+            continue;
+        }
+        validate_cidr(s)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_validate_cidr_list() {
+        assert!(validate_cidr_list(&[
+            "127.0.0.0/8".to_string(),
+            "192.168.0.0/16".to_string(),
+            "fe80::/10".to_string(),
+        ])
+        .is_ok());
+        assert!(validate_cidr_list(&["192.168.1.1".to_string()]).is_err());
+        assert!(validate_cidr_list(&["192.168.0.0/33".to_string()]).is_err());
+        assert!(validate_cidr_list(&["not-an-ip/24".to_string()]).is_err());
+    }
 }

@@ -1,13 +1,21 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
+  Check,
   CheckCircle2,
+  Copy,
   Download,
   Edit3,
+  Eye,
+  EyeOff,
+  FileCode2,
+  KeyRound,
+  Lock,
   Plus,
   Power,
   RefreshCw,
   Server,
+  Shield,
   Trash2,
   Upload,
   Cpu,
@@ -17,12 +25,52 @@ import { api, formatBytes, formatTime } from "../api";
 import type {
   EngineType,
   InstanceConfig,
+  InstancePreviewResponse,
   KernelEntry,
   KernelReleaseItem,
   PortBinding,
   ProfileMeta,
 } from "../types";
 import { Modal } from "../components/Modal";
+import { CodeEditor } from "../components/CodeEditor";
+
+const PRIVATE_CIDRS = [
+  "127.0.0.0/8",
+  "10.0.0.0/8",
+  "172.16.0.0/12",
+  "192.168.0.0/16",
+];
+
+function parseLines(raw: string): string[] {
+  return raw
+    .split("\n")
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+function generateRandomPassword(length = 16): string {
+  const chars =
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789!@#$%^&*_-";
+  const buf = new Uint32Array(length);
+  crypto.getRandomValues(buf);
+  let out = "";
+  for (let i = 0; i < length; i++) {
+    out += chars[buf[i] % chars.length];
+  }
+  return out;
+}
+
+function mergePrivateCidrs(current: string): string {
+  const list = parseLines(current);
+  const set = new Set(list);
+  for (const c of PRIVATE_CIDRS) {
+    if (!set.has(c)) {
+      list.push(c);
+      set.add(c);
+    }
+  }
+  return list.join("\n");
+}
 
 interface Props {
   currentInstanceId: string;
@@ -73,10 +121,33 @@ export const InstancesPage: React.FC<Props> = ({
   // Instance Modal
   const [modalOpen, setModalOpen] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
+  const [editingHadAuth, setEditingHadAuth] = useState(false);
   const [draft, setDraft] = useState<Partial<InstanceConfig>>({});
+  const [showAuthPwd, setShowAuthPwd] = useState(false);
+  const [lanAllowedText, setLanAllowedText] = useState("");
+  const [lanDisallowedText, setLanDisallowedText] = useState("");
   const [portConflicts, setPortConflicts] = useState<string[]>([]);
   const [checkingPorts, setCheckingPorts] = useState(false);
   const [saving, setSaving] = useState(false);
+
+  // Preview Config Modal
+  const [previewOpen, setPreviewOpen] = useState(false);
+  const [previewName, setPreviewName] = useState("");
+  const [previewLoading, setPreviewLoading] = useState(false);
+  const [previewData, setPreviewData] = useState<InstancePreviewResponse | null>(
+    null
+  );
+  const [previewErr, setPreviewErr] = useState<string | null>(null);
+  const [previewCopied, setPreviewCopied] = useState(false);
+
+  // Warnings Modal
+  const [warningsOpen, setWarningsOpen] = useState(false);
+  const [warningsTitle, setWarningsTitle] = useState("");
+  const [warningsList, setWarningsList] = useState<string[]>([]);
+  const [warningsFilter, setWarningsFilter] = useState<"all" | "info" | "warn">(
+    "all"
+  );
+  const [warningsCopied, setWarningsCopied] = useState(false);
 
   // Kernel library online releases & upload
   const [releaseEngine, setReleaseEngine] = useState<EngineType>("sing-box");
@@ -163,8 +234,19 @@ export const InstancesPage: React.FC<Props> = ({
       auto_start: true,
       port_bindings: [],
       tun: DEFAULT_TUN,
+      proxy_auth_enabled: false,
+      proxy_auth_username: "",
+      proxy_auth_password: "",
+      lan_allowed_ips: [],
+      lan_disallowed_ips: [],
+      dns_split_cn: true,
+      fake_ip_enabled: false,
     };
     setEditingId(null);
+    setEditingHadAuth(false);
+    setShowAuthPwd(false);
+    setLanAllowedText("");
+    setLanDisallowedText("");
     setDraft(init);
     setPortConflicts([]);
     loadGroupOptions(defaultProf);
@@ -173,13 +255,60 @@ export const InstancesPage: React.FC<Props> = ({
 
   const openEditInstance = (inst: InstanceConfig) => {
     setEditingId(inst.id);
+    setEditingHadAuth(!!inst.proxy_auth_enabled);
+    setShowAuthPwd(false);
+    setLanAllowedText((inst.lan_allowed_ips || []).join("\n"));
+    setLanDisallowedText((inst.lan_disallowed_ips || []).join("\n"));
     setDraft({
       ...inst,
+      proxy_auth_enabled: !!inst.proxy_auth_enabled,
+      proxy_auth_username: inst.proxy_auth_username || "",
+      proxy_auth_password: inst.proxy_auth_enabled
+        ? ""
+        : inst.proxy_auth_password || "",
+      lan_allowed_ips: inst.lan_allowed_ips || [],
+      lan_disallowed_ips: inst.lan_disallowed_ips || [],
+      dns_split_cn: inst.dns_split_cn ?? true,
+      fake_ip_enabled: !!inst.fake_ip_enabled,
       port_bindings: (inst.port_bindings || []).map((b) => ({ ...b })),
     });
     setPortConflicts([]);
     loadGroupOptions(inst.active_profile_id);
     setModalOpen(true);
+  };
+
+  const openPreview = async (inst: InstanceConfig) => {
+    setPreviewName(inst.name);
+    setPreviewData(null);
+    setPreviewErr(null);
+    setPreviewCopied(false);
+    setPreviewLoading(true);
+    setPreviewOpen(true);
+    try {
+      const res = await api.previewInstance(inst.id);
+      setPreviewData(res);
+    } catch (e: any) {
+      setPreviewErr(e.message || "预览失败");
+    } finally {
+      setPreviewLoading(false);
+    }
+  };
+
+  const openWarnings = (inst: InstanceConfig, warnings: string[]) => {
+    setWarningsTitle(inst.name);
+    setWarningsList(warnings);
+    setWarningsFilter("all");
+    setWarningsCopied(false);
+    setWarningsOpen(true);
+  };
+
+  const copyText = async (text: string, onDone: () => void) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      onDone();
+    } catch {
+      notify("err", "复制失败，请手动选中复制");
+    }
   };
 
   const runPortCheck = async (candidate: Partial<InstanceConfig>) => {
@@ -199,7 +328,12 @@ export const InstancesPage: React.FC<Props> = ({
   };
 
   const saveInstance = async () => {
-    const ok = await runPortCheck(draft);
+    const payload: Partial<InstanceConfig> = {
+      ...draft,
+      lan_allowed_ips: parseLines(lanAllowedText),
+      lan_disallowed_ips: parseLines(lanDisallowedText),
+    };
+    const ok = await runPortCheck(payload);
     if (!ok) {
       notify("err", "存在端口冲突，请先调整端口");
       return;
@@ -207,10 +341,10 @@ export const InstancesPage: React.FC<Props> = ({
     setSaving(true);
     try {
       if (editingId) {
-        await api.updateInstance(editingId, draft);
+        await api.updateInstance(editingId, payload);
         notify("ok", "实例已保存并应用");
       } else {
-        const created = await api.createInstance(draft);
+        const created = await api.createInstance(payload);
         if (created.start_error) {
           notify("err", `实例已创建但启动失败：${created.start_error}`);
         } else {
@@ -382,6 +516,9 @@ export const InstancesPage: React.FC<Props> = ({
             const st = inst.status;
             const running = !!st?.running;
             const isCurrent = inst.id === currentInstanceId;
+            const warnings = st?.last_warnings?.length
+              ? st.last_warnings
+              : inst.last_warnings || [];
             return (
               <div
                 key={inst.id}
@@ -410,6 +547,12 @@ export const InstancesPage: React.FC<Props> = ({
                       {isCurrent && (
                         <span className="rounded-full bg-indigo-50 px-2 py-0.5 text-[10px] font-medium text-indigo-700 dark:bg-indigo-950/60 dark:text-indigo-300">
                           当前控制
+                        </span>
+                      )}
+                      {inst.proxy_auth_enabled && (
+                        <span className="inline-flex items-center gap-0.5 rounded-full border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[10px] font-medium text-emerald-700 dark:border-emerald-900/60 dark:bg-emerald-950/50 dark:text-emerald-300">
+                          <Lock className="h-2.5 w-2.5" />
+                          已启用认证
                         </span>
                       )}
                     </div>
@@ -477,13 +620,22 @@ export const InstancesPage: React.FC<Props> = ({
                     {st.last_error}
                   </div>
                 )}
-                {(st?.last_warnings?.length || 0) > 0 && (
+                {warnings.length > 0 && (
                   <div className="mt-2 rounded-lg bg-amber-50 px-2.5 py-1.5 text-[11px] text-amber-800 dark:bg-amber-950/40 dark:text-amber-300">
-                    <div className="font-semibold">
-                      编译提示 ({st!.last_warnings!.length})：
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-semibold">
+                        编译提示 ({warnings.length})：
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => openWarnings(inst, warnings)}
+                        className="text-[10px] font-medium text-amber-700 underline hover:text-amber-900 dark:text-amber-300 dark:hover:text-amber-100"
+                      >
+                        查看全部
+                      </button>
                     </div>
                     <ul className="mt-0.5 list-inside list-disc space-y-0.5">
-                      {st!.last_warnings!.slice(0, 4).map((w, i) => (
+                      {warnings.slice(0, 4).map((w, i) => (
                         <li key={i} className="truncate">
                           {w}
                         </li>
@@ -532,6 +684,12 @@ export const InstancesPage: React.FC<Props> = ({
                     className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1.5 text-[11px] font-medium hover:bg-slate-50 dark:border-slate-700 dark:hover:bg-slate-800"
                   >
                     <Edit3 className="h-3 w-3" /> 编辑 / 多端口
+                  </button>
+                  <button
+                    onClick={() => openPreview(inst)}
+                    className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1.5 text-[11px] font-medium hover:bg-slate-50 dark:border-slate-700 dark:hover:bg-slate-800"
+                  >
+                    <FileCode2 className="h-3 w-3" /> 预览配置
                   </button>
                   {inst.id !== "default" && (
                     <button
@@ -873,6 +1031,177 @@ export const InstancesPage: React.FC<Props> = ({
             </div>
           </div>
 
+          {/* sing-box specific DNS options */}
+          {draft.engine === "sing-box" && (
+            <div className="rounded-xl border border-teal-200 bg-teal-50/50 p-3.5 dark:border-teal-900/60 dark:bg-teal-950/30">
+              <div className="mb-2 text-[11px] font-semibold text-teal-800 dark:text-teal-300">
+                sing-box 专属 DNS 选项
+              </div>
+              <div className="flex flex-wrap gap-5">
+                <label className="inline-flex cursor-pointer items-center gap-2">
+                  <input
+                    type="checkbox"
+                    checked={draft.dns_split_cn ?? true}
+                    onChange={(e) =>
+                      setDraft({ ...draft, dns_split_cn: e.target.checked })
+                    }
+                  />
+                  <span>CN / 海外 DNS 分流</span>
+                </label>
+                <label className="inline-flex cursor-pointer items-center gap-2">
+                  <input
+                    type="checkbox"
+                    checked={!!draft.fake_ip_enabled}
+                    onChange={(e) =>
+                      setDraft({ ...draft, fake_ip_enabled: e.target.checked })
+                    }
+                  />
+                  <span>启用 Fake-IP 模式</span>
+                </label>
+              </div>
+            </div>
+          )}
+
+          {/* Main Port Auth */}
+          <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 dark:border-slate-800 dark:bg-slate-950/40">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="inline-flex items-center gap-1.5 font-semibold">
+                <Lock className="h-3.5 w-3.5 text-indigo-500" />
+                主端口认证 (HTTP / SOCKS5 / Mixed)
+              </div>
+              <label className="inline-flex cursor-pointer items-center gap-1.5">
+                <input
+                  type="checkbox"
+                  checked={!!draft.proxy_auth_enabled}
+                  onChange={(e) =>
+                    setDraft({
+                      ...draft,
+                      proxy_auth_enabled: e.target.checked,
+                    })
+                  }
+                />
+                启用主端口认证
+              </label>
+            </div>
+            {draft.proxy_auth_enabled && (
+              <div className="mt-3 grid gap-3 sm:grid-cols-2">
+                <div>
+                  <label className="mb-1 block text-[11px] font-medium text-slate-500">
+                    用户名
+                  </label>
+                  <input
+                    value={draft.proxy_auth_username || ""}
+                    onChange={(e) =>
+                      setDraft({
+                        ...draft,
+                        proxy_auth_username: e.target.value,
+                      })
+                    }
+                    placeholder="proxy_user"
+                    className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2 outline-none focus:border-indigo-500 dark:border-slate-700 dark:bg-slate-950"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-[11px] font-medium text-slate-500">
+                    密码
+                  </label>
+                  <div className="flex items-center gap-1.5">
+                    <div className="relative flex-1">
+                      <input
+                        type={showAuthPwd ? "text" : "password"}
+                        value={draft.proxy_auth_password || ""}
+                        onChange={(e) =>
+                          setDraft({
+                            ...draft,
+                            proxy_auth_password: e.target.value,
+                          })
+                        }
+                        placeholder={
+                          editingId && editingHadAuth
+                            ? "留空则保持不变"
+                            : "输入认证密码"
+                        }
+                        className="w-full rounded-xl border border-slate-200 bg-white py-2 pr-8 pl-3 font-mono outline-none focus:border-indigo-500 dark:border-slate-700 dark:bg-slate-950"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowAuthPwd((v) => !v)}
+                        className="absolute top-2 right-2 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200"
+                        title={showAuthPwd ? "隐藏密码" : "显示密码"}
+                      >
+                        {showAuthPwd ? (
+                          <EyeOff className="h-4 w-4" />
+                        ) : (
+                          <Eye className="h-4 w-4" />
+                        )}
+                      </button>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setDraft({
+                          ...draft,
+                          proxy_auth_password: generateRandomPassword(16),
+                        });
+                        setShowAuthPwd(true);
+                      }}
+                      className="inline-flex shrink-0 items-center gap-1 rounded-xl border border-slate-200 bg-white px-2.5 py-2 text-[11px] font-medium hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:hover:bg-slate-800"
+                      title="生成 16 位随机密码"
+                    >
+                      <KeyRound className="h-3.5 w-3.5 text-indigo-500" />
+                      随机生成
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* LAN CIDR Allow/Disallow Lists */}
+          <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 dark:border-slate-800 dark:bg-slate-950/40">
+            <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
+              <div className="inline-flex items-center gap-1.5 font-semibold">
+                <Shield className="h-3.5 w-3.5 text-indigo-500" />
+                局域网 CIDR 访问控制
+              </div>
+              <button
+                type="button"
+                onClick={() =>
+                  setLanAllowedText((cur) => mergePrivateCidrs(cur))
+                }
+                className="rounded-lg border border-indigo-200 bg-indigo-50 px-2.5 py-1 text-[11px] font-medium text-indigo-700 hover:bg-indigo-100 dark:border-indigo-800/70 dark:bg-indigo-950/50 dark:text-indigo-300"
+              >
+                填入常用私有网段
+              </button>
+            </div>
+            <div className="grid gap-3 sm:grid-cols-2">
+              <div>
+                <label className="mb-1 block text-[11px] text-slate-500">
+                  允许白名单（lan_allowed_ips，每行一个 CIDR）
+                </label>
+                <textarea
+                  rows={3}
+                  value={lanAllowedText}
+                  onChange={(e) => setLanAllowedText(e.target.value)}
+                  placeholder={"127.0.0.0/8\n192.168.0.0/16"}
+                  className="mono w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs outline-none focus:border-indigo-500 dark:border-slate-700 dark:bg-slate-950"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-[11px] text-slate-500">
+                  拒绝黑名单（lan_disallowed_ips，每行一个 CIDR）
+                </label>
+                <textarea
+                  rows={3}
+                  value={lanDisallowedText}
+                  onChange={(e) => setLanDisallowedText(e.target.value)}
+                  placeholder={"10.0.0.100/32"}
+                  className="mono w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs outline-none focus:border-indigo-500 dark:border-slate-700 dark:bg-slate-950"
+                />
+              </div>
+            </div>
+          </div>
+
           {/* Multi-Port Bindings Editor */}
           <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 dark:border-slate-800 dark:bg-slate-950/40">
             <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
@@ -1058,6 +1387,184 @@ export const InstancesPage: React.FC<Props> = ({
             </div>
           </div>
         </div>
+      </Modal>
+
+      {/* PREVIEW CONFIG MODAL */}
+      <Modal
+        open={previewOpen}
+        onClose={() => setPreviewOpen(false)}
+        title={`配置预览 · ${previewName}`}
+        wide
+      >
+        <div className="space-y-3">
+          {previewLoading ? (
+            <div className="flex items-center justify-center gap-2 py-12 text-xs text-slate-500">
+              <RefreshCw className="h-4 w-4 animate-spin" />
+              正在生成运行配置预览...
+            </div>
+          ) : previewErr ? (
+            <div className="rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-3 text-xs text-rose-700 dark:border-rose-900/60 dark:bg-rose-950/40 dark:text-rose-300">
+              {previewErr}
+            </div>
+          ) : previewData ? (
+            <>
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span
+                    className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold uppercase ${engineBadge(
+                      previewData.engine
+                    )}`}
+                  >
+                    {previewData.engine}
+                  </span>
+                  <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[10px] font-medium uppercase text-slate-600 dark:bg-slate-800 dark:text-slate-300">
+                    {previewData.format}
+                  </span>
+                  <span className="text-slate-500 tabular-nums">
+                    节点数：<b>{previewData.node_count}</b>
+                  </span>
+                  <span
+                    className={`tabular-nums ${
+                      previewData.warnings.length > 0
+                        ? "text-amber-600 dark:text-amber-400"
+                        : "text-slate-500"
+                    }`}
+                  >
+                    提示/警告：<b>{previewData.warnings.length}</b>
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() =>
+                    copyText(previewData.content, () => {
+                      setPreviewCopied(true);
+                      setTimeout(() => setPreviewCopied(false), 2000);
+                    })
+                  }
+                  className="inline-flex items-center gap-1 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:hover:bg-slate-800"
+                >
+                  {previewCopied ? (
+                    <>
+                      <Check className="h-3.5 w-3.5 text-emerald-500" />
+                      已复制
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="h-3.5 w-3.5" />
+                      复制配置
+                    </>
+                  )}
+                </button>
+              </div>
+              <CodeEditor
+                value={previewData.content}
+                onChange={() => {}}
+                readOnly
+                rows={22}
+              />
+            </>
+          ) : null}
+        </div>
+      </Modal>
+
+      {/* ALL WARNINGS MODAL */}
+      <Modal
+        open={warningsOpen}
+        onClose={() => setWarningsOpen(false)}
+        title={`编译提示 · ${warningsTitle} (${warningsList.length})`}
+        wide
+      >
+        {(() => {
+          const infoCount = warningsList.filter((w) =>
+            w.toUpperCase().includes("[INFO]")
+          ).length;
+          const warnCount = warningsList.filter((w) =>
+            w.toUpperCase().includes("[WARN]")
+          ).length;
+          const filtered = warningsList.filter((w) => {
+            if (warningsFilter === "info")
+              return w.toUpperCase().includes("[INFO]");
+            if (warningsFilter === "warn")
+              return w.toUpperCase().includes("[WARN]");
+            return true;
+          });
+          return (
+            <div className="space-y-3 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="inline-flex rounded-xl border border-slate-200 bg-slate-50 p-0.5 dark:border-slate-700 dark:bg-slate-950">
+                  {(
+                    [
+                      ["all", `全部 (${warningsList.length})`],
+                      ["info", `[INFO] (${infoCount})`],
+                      ["warn", `[WARN] (${warnCount})`],
+                    ] as const
+                  ).map(([key, label]) => (
+                    <button
+                      key={key}
+                      type="button"
+                      onClick={() => setWarningsFilter(key)}
+                      className={`rounded-lg px-2.5 py-1 text-[11px] font-medium transition ${
+                        warningsFilter === key
+                          ? "bg-indigo-600 text-white"
+                          : "text-slate-600 hover:text-slate-900 dark:text-slate-300 dark:hover:text-white"
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+                <button
+                  type="button"
+                  onClick={() =>
+                    copyText(warningsList.join("\n"), () => {
+                      setWarningsCopied(true);
+                      setTimeout(() => setWarningsCopied(false), 2000);
+                    })
+                  }
+                  className="inline-flex items-center gap-1 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:hover:bg-slate-800"
+                >
+                  {warningsCopied ? (
+                    <>
+                      <Check className="h-3.5 w-3.5 text-emerald-500" />
+                      已复制
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="h-3.5 w-3.5" />
+                      复制全部
+                    </>
+                  )}
+                </button>
+              </div>
+              {filtered.length === 0 ? (
+                <div className="rounded-xl border border-dashed border-slate-200 py-8 text-center text-slate-400 dark:border-slate-700">
+                  当前筛选条件下没有记录
+                </div>
+              ) : (
+                <div className="max-h-96 space-y-1.5 overflow-y-auto pr-1">
+                  {filtered.map((w, i) => {
+                    const isWarn = w.toUpperCase().includes("[WARN]");
+                    const isInfo = w.toUpperCase().includes("[INFO]");
+                    return (
+                      <div
+                        key={i}
+                        className={`mono rounded-xl border px-3 py-2 text-[11px] leading-relaxed break-all ${
+                          isWarn
+                            ? "border-amber-200 bg-amber-50 text-amber-800 dark:border-amber-900/60 dark:bg-amber-950/40 dark:text-amber-300"
+                            : isInfo
+                            ? "border-sky-200 bg-sky-50 text-sky-800 dark:border-sky-900/60 dark:bg-sky-950/40 dark:text-sky-300"
+                            : "border-slate-200 bg-slate-50 text-slate-700 dark:border-slate-800 dark:bg-slate-950 dark:text-slate-300"
+                        }`}
+                      >
+                        {w}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          );
+        })()}
       </Modal>
     </div>
   );

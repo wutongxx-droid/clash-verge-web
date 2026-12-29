@@ -18,9 +18,9 @@
 
 GitHub Actions 工作流定义在 [`.github/workflows/build.yml`](../.github/workflows/build.yml)：
 - 推送 `main` 或 PR：构建前端 + `cargo build --release --locked` + 上传 14 天 artifact。
-- 推送 `v*` 标签（如 `v0.3.2`）：额外自动创建/发布正式 **GitHub Release**，附带：
-  - `clash-verge-web-linux-amd64.tar.gz`
-  - `clash-verge-web-linux-amd64.tar.gz.sha256`
+- 推送 `v*` 标签（如 `v0.4.0`）：额外自动创建/发布正式 **GitHub Release**，附带双架构产物：
+  - `clash-verge-web-linux-amd64.tar.gz` + `.sha256`
+  - `clash-verge-web-linux-arm64.tar.gz` + `.sha256`（原生 `ubuntu-24.04-arm` 构建）
 
 ### 标准发版步骤
 1. 若修改了 `Cargo.toml` 依赖或版本号，**必须同步更新 `Cargo.lock`**（否则 CI `--locked` 会失败）。

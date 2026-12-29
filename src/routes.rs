@@ -2,10 +2,13 @@ use crate::auth::{
     clear_session_cookie, create_session, extract_session_token, hash_password, hash_token,
     make_session_cookie, require_auth, verify_password,
 };
-use crate::backup::{export_full_backup, import_clash_verge_dir, import_clash_verge_zip, import_full_backup};
+use crate::backup::{
+    create_auto_backup, delete_auto_backup, export_full_backup, import_clash_verge_dir,
+    import_clash_verge_zip, import_full_backup, list_auto_backups,
+};
 use crate::config::{
-    AppSettings, CollectionConfig, CustomGroupConfig, EngineType, EnhancementSet, InstanceConfig,
-    ManualNode, ProfileMeta, ProfileType, RuleProviderItem,
+    validate_cidr_list, AppSettings, CollectionConfig, CustomGroupConfig, EngineType,
+    EnhancementSet, InstanceConfig, ManualNode, ProfileMeta, ProfileType, RuleProviderItem,
 };
 use crate::kernels::{
     delete_kernel, detect_engine_from_binary, download_and_install_kernel, fetch_available_releases,
@@ -17,9 +20,9 @@ use crate::mihomo::{
 };
 use crate::profiles::{
     activate_profile, apply_instance, apply_rule_template, check_port_conflicts,
-    compose_profile_yaml, count_proxies, get_rules_detail, parse_manual_node_fields,
-    reapply_active_profile, reapply_all_running_instances, reapply_running_instances_for_profile,
-    refresh_profile, set_profile_match_group,
+    compose_instance_config, compose_profile_yaml, count_proxies, get_rules_detail,
+    parse_manual_node_fields, reapply_active_profile, reapply_all_running_instances,
+    reapply_running_instances_for_profile, refresh_profile, set_profile_match_group,
 };
 use crate::rules_engine::{
     builtin_custom_group_presets, builtin_rule_provider_presets, extract_proxy_names,
@@ -84,6 +87,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/instances/:id/start", post(post_instance_start))
         .route("/instances/:id/stop", post(post_instance_stop))
         .route("/instances/:id/restart", post(post_instance_restart))
+        .route("/instances/:id/preview", get(get_instance_preview))
         // Settings
         .route("/settings", get(get_settings).put(put_settings))
         // Profiles
@@ -146,11 +150,17 @@ pub fn build_router(state: AppState) -> Router {
         // Backup & Import
         .route("/backup/export", get(get_backup_export))
         .route("/backup/import", post(post_backup_import))
+        .route("/backup/auto", get(get_auto_backups))
+        .route("/backup/auto/run", post(post_run_auto_backup))
+        .route("/backup/auto/download/:name", get(get_auto_backup_download))
+        .route("/backup/auto/:name", delete(delete_auto_backup_route))
         .route("/import/clash-verge-zip", post(post_import_cv_zip))
         .route("/import/clash-verge-dir", post(post_import_cv_dir))
         // Telemetry & Logs history
         .route("/telemetry/traffic", get(get_telemetry_traffic))
         .route("/telemetry/summary", get(get_telemetry_summary))
+        .route("/telemetry/db-info", get(get_telemetry_db_info))
+        .route("/telemetry/compact", post(post_telemetry_compact))
         .route("/logs/history", get(get_logs_history))
         .route("/logs/clear", delete(delete_logs_clear))
         .route("/logs/download", get(get_logs_download))
@@ -556,6 +566,7 @@ fn instance_public_json(
     let mut v = serde_json::to_value(inst).unwrap_or_default();
     if let Some(m) = v.as_object_mut() {
         m.remove("controller_secret");
+        m.remove("proxy_auth_password");
         m.insert("status".to_string(), serde_json::to_value(status).unwrap_or_default());
         m.insert("profile_name".to_string(), serde_json::json!(profile_name));
         m.insert("kernel_name".to_string(), serde_json::json!(kernel_name));
@@ -612,6 +623,14 @@ async fn create_instance(
     if req.controller_port == 0 || req.mixed_port == 0 {
         return err_resp(StatusCode::BAD_REQUEST, "控制端口和主 Mixed 端口不能为 0");
     }
+    if let Err(e) = validate_cidr_list(&req.lan_allowed_ips) {
+        return err_resp(StatusCode::BAD_REQUEST, format!("白名单 CIDR 错误: {}", e));
+    }
+    if let Err(e) = validate_cidr_list(&req.lan_disallowed_ips) {
+        return err_resp(StatusCode::BAD_REQUEST, format!("黑名单 CIDR 错误: {}", e));
+    }
+    req.lan_allowed_ips.retain(|s| !s.trim().is_empty());
+    req.lan_disallowed_ips.retain(|s| !s.trim().is_empty());
 
     let auto_start = req.auto_start;
     {
@@ -650,6 +669,14 @@ async fn update_instance(
     if incoming.name.is_empty() {
         return err_resp(StatusCode::BAD_REQUEST, "实例名称不能为空");
     }
+    if let Err(e) = validate_cidr_list(&incoming.lan_allowed_ips) {
+        return err_resp(StatusCode::BAD_REQUEST, format!("白名单 CIDR 错误: {}", e));
+    }
+    if let Err(e) = validate_cidr_list(&incoming.lan_disallowed_ips) {
+        return err_resp(StatusCode::BAD_REQUEST, format!("黑名单 CIDR 错误: {}", e));
+    }
+    incoming.lan_allowed_ips.retain(|s| !s.trim().is_empty());
+    incoming.lan_disallowed_ips.retain(|s| !s.trim().is_empty());
 
     let was_running = instance_status(&state, &id).await.running;
     {
@@ -659,6 +686,9 @@ async fn update_instance(
         };
         incoming.controller_secret = store.instances[idx].controller_secret.clone();
         incoming.last_warnings = store.instances[idx].last_warnings.clone();
+        if incoming.proxy_auth_enabled && incoming.proxy_auth_password.is_empty() {
+            incoming.proxy_auth_password = store.instances[idx].proxy_auth_password.clone();
+        }
         let conflicts = check_port_conflicts(&store, &incoming);
         if !conflicts.is_empty() {
             return err_resp(StatusCode::BAD_REQUEST, conflicts.join("；"));
@@ -675,6 +705,11 @@ async fn update_instance(
             store.settings.redir_enabled = incoming.redir_enabled;
             store.settings.allow_lan = incoming.allow_lan;
             store.settings.tun = incoming.tun.clone();
+            store.settings.proxy_auth_enabled = incoming.proxy_auth_enabled;
+            store.settings.proxy_auth_username = incoming.proxy_auth_username.clone();
+            store.settings.proxy_auth_password = incoming.proxy_auth_password.clone();
+            store.settings.lan_allowed_ips = incoming.lan_allowed_ips.clone();
+            store.settings.lan_disallowed_ips = incoming.lan_disallowed_ips.clone();
             if incoming.active_profile_id.is_some() {
                 store.active_profile_id = incoming.active_profile_id.clone();
             }
@@ -732,6 +767,110 @@ async fn post_instance_restart(State(state): State<AppState>, Path(id): Path<Str
     }
 }
 
+fn sanitize_json_secrets(val: &mut serde_json::Value) {
+    match val {
+        serde_json::Value::Object(map) => {
+            for (k, v) in map.iter_mut() {
+                if matches!(
+                    k.as_str(),
+                    "secret" | "password" | "pre_shared_key" | "private_key" | "private_key_passphrase"
+                ) {
+                    if !v.as_str().map(|s| s.is_empty()).unwrap_or(false) {
+                        *v = serde_json::json!("***");
+                    }
+                } else {
+                    sanitize_json_secrets(v);
+                }
+            }
+        }
+        serde_json::Value::Array(arr) => {
+            for item in arr.iter_mut() {
+                sanitize_json_secrets(item);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn sanitize_yaml_secrets(val: &mut YamlValue) {
+    match val {
+        YamlValue::Mapping(map) => {
+            for (k, v) in map.iter_mut() {
+                let key = k.as_str().unwrap_or("");
+                if matches!(
+                    key,
+                    "secret" | "password" | "private-key" | "psk" | "auth-str" | "uuid"
+                ) {
+                    *v = YamlValue::String("***".to_string());
+                } else if key == "authentication" {
+                    if let YamlValue::Sequence(seq) = v {
+                        for item in seq.iter_mut() {
+                            if let Some(s) = item.as_str() {
+                                let user = s.split_once(':').map(|(u, _)| u).unwrap_or("user");
+                                *item = YamlValue::String(format!("{}:***", user));
+                            }
+                        }
+                    }
+                } else {
+                    sanitize_yaml_secrets(v);
+                }
+            }
+        }
+        YamlValue::Sequence(seq) => {
+            for item in seq.iter_mut() {
+                sanitize_yaml_secrets(item);
+            }
+        }
+        _ => {}
+    }
+}
+
+async fn get_instance_preview(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    let engine = {
+        let store = state.store.read().await;
+        match store.instances.iter().find(|i| i.id == id) {
+            Some(i) => i.engine.clone(),
+            None => return err_resp(StatusCode::NOT_FOUND, "instance not found"),
+        }
+    };
+    match compose_instance_config(&state, &id).await {
+        Ok((bytes, node_count, warnings)) => {
+            let (fmt, content) = match engine {
+                EngineType::Mihomo => {
+                    let sanitized = match serde_yaml::from_slice::<YamlValue>(&bytes) {
+                        Ok(mut y) => {
+                            sanitize_yaml_secrets(&mut y);
+                            serde_yaml::to_string(&y).unwrap_or_default()
+                        }
+                        Err(_) => String::from_utf8_lossy(&bytes).to_string(),
+                    };
+                    ("yaml", sanitized)
+                }
+                EngineType::SingBox => {
+                    let sanitized = match serde_json::from_slice::<serde_json::Value>(&bytes) {
+                        Ok(mut j) => {
+                            sanitize_json_secrets(&mut j);
+                            serde_json::to_string_pretty(&j).unwrap_or_default()
+                        }
+                        Err(_) => String::from_utf8_lossy(&bytes).to_string(),
+                    };
+                    ("json", sanitized)
+                }
+            };
+            Json(serde_json::json!({
+                "instance_id": id,
+                "engine": engine,
+                "format": fmt,
+                "content": content,
+                "node_count": node_count,
+                "warnings": warnings,
+            }))
+            .into_response()
+        }
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
+    }
+}
+
 async fn get_core_check_update(State(state): State<AppState>) -> Response {
     match check_latest_mihomo_release(&state).await {
         Ok(v) => Json(v).into_response(),
@@ -767,6 +906,7 @@ fn settings_public_json(s: &AppSettings) -> serde_json::Value {
     let mut v = serde_json::to_value(s).unwrap_or_default();
     if let Some(m) = v.as_object_mut() {
         m.remove("controller_secret");
+        m.remove("proxy_auth_password");
     }
     v
 }
@@ -780,12 +920,24 @@ async fn put_settings(
     State(state): State<AppState>,
     Json(mut incoming): Json<AppSettings>,
 ) -> Response {
+    if let Err(e) = validate_cidr_list(&incoming.lan_allowed_ips) {
+        return err_resp(StatusCode::BAD_REQUEST, format!("白名单 CIDR 错误: {}", e));
+    }
+    if let Err(e) = validate_cidr_list(&incoming.lan_disallowed_ips) {
+        return err_resp(StatusCode::BAD_REQUEST, format!("黑名单 CIDR 错误: {}", e));
+    }
+    incoming.lan_allowed_ips.retain(|s| !s.trim().is_empty());
+    incoming.lan_disallowed_ips.retain(|s| !s.trim().is_empty());
+
     let needs_reapply = {
         let mut store = state.store.write().await;
         // Keep internal secret & web bind/port stable unless intentionally changed via config
         incoming.controller_secret = store.settings.controller_secret.clone();
         incoming.web_bind = store.settings.web_bind.clone();
         incoming.web_port = store.settings.web_port;
+        if incoming.proxy_auth_enabled && incoming.proxy_auth_password.is_empty() {
+            incoming.proxy_auth_password = store.settings.proxy_auth_password.clone();
+        }
         // Mirror core settings to default instance
         if let Some(def) = store.instances.iter_mut().find(|i| i.id == "default") {
             def.controller_port = incoming.controller_port;
@@ -798,6 +950,11 @@ async fn put_settings(
             def.redir_enabled = incoming.redir_enabled;
             def.allow_lan = incoming.allow_lan;
             def.tun = incoming.tun.clone();
+            def.proxy_auth_enabled = incoming.proxy_auth_enabled;
+            def.proxy_auth_username = incoming.proxy_auth_username.clone();
+            def.proxy_auth_password = incoming.proxy_auth_password.clone();
+            def.lan_allowed_ips = incoming.lan_allowed_ips.clone();
+            def.lan_disallowed_ips = incoming.lan_disallowed_ips.clone();
         }
         store.settings = incoming;
         if let Err(e) = state.paths.save_store(&store) {
@@ -1237,6 +1394,7 @@ async fn create_rule_provider(
         }
     }
     let _ = reapply_active_profile(&state).await;
+    reapply_all_running_instances(&state).await;
     Json(item).into_response()
 }
 
@@ -1264,6 +1422,7 @@ async fn update_rule_provider(
         cloned
     };
     let _ = reapply_active_profile(&state).await;
+    reapply_all_running_instances(&state).await;
     Json(updated).into_response()
 }
 
@@ -1279,6 +1438,7 @@ async fn delete_rule_provider(
         }
     }
     let _ = reapply_active_profile(&state).await;
+    reapply_all_running_instances(&state).await;
     Json(serde_json::json!({ "ok": true })).into_response()
 }
 
@@ -1662,6 +1822,79 @@ async fn post_import_cv_dir(
         Ok(v) => Json(v).into_response(),
         Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
     }
+}
+
+async fn get_auto_backups(State(state): State<AppState>) -> impl IntoResponse {
+    Json(list_auto_backups(&state.paths))
+}
+
+async fn post_run_auto_backup(State(state): State<AppState>) -> Response {
+    let store = state.store.read().await;
+    let keep = store.settings.auto_backup_keep.max(1);
+    match create_auto_backup(&store, &state.paths, keep) {
+        Ok(entry) => Json(entry).into_response(),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn get_auto_backup_download(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+) -> Response {
+    if !name.starts_with("auto-")
+        || !name.ends_with(".zip")
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains("..")
+    {
+        return err_resp(StatusCode::BAD_REQUEST, "非法备份文件名");
+    }
+    let p = state.paths.backups_dir().join(&name);
+    match std::fs::read(&p) {
+        Ok(bytes) => Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "application/zip")
+            .header(
+                header::CONTENT_DISPOSITION,
+                format!("attachment; filename=\"{}\"", name),
+            )
+            .body(axum::body::Body::from(bytes))
+            .unwrap(),
+        Err(_) => err_resp(StatusCode::NOT_FOUND, "backup not found"),
+    }
+}
+
+async fn delete_auto_backup_route(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+) -> Response {
+    match delete_auto_backup(&state.paths, &name) {
+        Ok(_) => Json(serde_json::json!({ "ok": true })).into_response(),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+fn telemetry_db_info_json(state: &AppState) -> serde_json::Value {
+    let (db_bytes, wal_bytes, shm_bytes) = state.telemetry.db_file_sizes();
+    serde_json::json!({
+        "db_bytes": db_bytes,
+        "wal_bytes": wal_bytes,
+        "shm_bytes": shm_bytes,
+        "total_bytes": db_bytes + wal_bytes + shm_bytes,
+    })
+}
+
+async fn get_telemetry_db_info(State(state): State<AppState>) -> impl IntoResponse {
+    Json(telemetry_db_info_json(&state))
+}
+
+async fn post_telemetry_compact(State(state): State<AppState>) -> impl IntoResponse {
+    state.telemetry.request_compact();
+    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    Json(serde_json::json!({
+        "ok": true,
+        "info": telemetry_db_info_json(&state),
+    }))
 }
 
 // --- Telemetry & Logs History (instance-aware) ---
