@@ -73,6 +73,8 @@ function mergePrivateCidrs(current: string): string {
 }
 
 interface Props {
+  initialTab?: "instances" | "kernels";
+  onTabChange?: (tab: "instances" | "kernels") => void;
   currentInstanceId: string;
   onSelectInstance: (id: string) => void;
   onChanged: () => void;
@@ -104,11 +106,22 @@ function makeEmptyBinding(port = 17891): PortBinding {
 }
 
 export const InstancesPage: React.FC<Props> = ({
+  initialTab,
+  onTabChange,
   currentInstanceId,
   onSelectInstance,
   onChanged,
 }) => {
-  const [tab, setTab] = useState<"instances" | "kernels">("instances");
+  const [tab, setTabState] = useState<"instances" | "kernels">(
+    initialTab || "instances"
+  );
+  const setTab = (next: "instances" | "kernels") => {
+    setTabState(next);
+    onTabChange?.(next);
+  };
+  useEffect(() => {
+    if (initialTab) setTabState(initialTab);
+  }, [initialTab]);
   const [instances, setInstances] = useState<InstanceConfig[]>([]);
   const [kernels, setKernels] = useState<KernelEntry[]>([]);
   const [profiles, setProfiles] = useState<ProfileMeta[]>([]);
@@ -178,6 +191,13 @@ export const InstancesPage: React.FC<Props> = ({
   useEffect(() => {
     loadAll().catch((e) => notify("err", e.message));
   }, []);
+
+  useEffect(() => {
+    if (tab === "kernels" && releases.length === 0) {
+      fetchReleases(releaseEngine);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tab]);
 
   const loadGroupOptions = async (profileId?: string | null) => {
     if (!profileId) {

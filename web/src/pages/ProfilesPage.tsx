@@ -72,14 +72,19 @@ const DEFAULT_COLLECTION: CollectionConfig = {
 
 export const ProfilesPage: React.FC<{
   initialTab?: "profiles" | "nodes" | "groups";
+  onTabChange?: (tab: "profiles" | "nodes" | "groups") => void;
   onCoreChanged: () => void;
   onOpenRules?: (profileId: string) => void;
-}> = ({ initialTab, onCoreChanged, onOpenRules }) => {
-  const [tab, setTab] = useState<"profiles" | "nodes" | "groups">(
+}> = ({ initialTab, onTabChange, onCoreChanged, onOpenRules }) => {
+  const [tab, setTabState] = useState<"profiles" | "nodes" | "groups">(
     initialTab || "profiles"
   );
+  const setTab = (next: "profiles" | "nodes" | "groups") => {
+    setTabState(next);
+    onTabChange?.(next);
+  };
   useEffect(() => {
-    if (initialTab) setTab(initialTab);
+    if (initialTab) setTabState(initialTab);
   }, [initialTab]);
   const [profiles, setProfiles] = useState<ProfileMeta[]>([]);
   const [activeId, setActiveId] = useState<string | null>(null);
