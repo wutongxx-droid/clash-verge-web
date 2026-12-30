@@ -138,12 +138,27 @@ const SOURCE_META: Record<string, { label: string; cls: string }> = {
 
 export const RulesPage: React.FC<{
   instanceId?: string;
+  initialTab?: "active" | "editor" | "providers" | "test";
   initialProfileId?: string | null;
+  onTabChange?: (tab: "active" | "editor" | "providers" | "test") => void;
   onCoreChanged?: () => void;
-}> = ({ instanceId = "default", initialProfileId, onCoreChanged }) => {
-  const [tab, setTab] = useState<"active" | "editor" | "providers" | "test">(
-    initialProfileId ? "editor" : "active"
+}> = ({
+  instanceId = "default",
+  initialTab,
+  initialProfileId,
+  onTabChange,
+  onCoreChanged,
+}) => {
+  const [tab, setTabState] = useState<"active" | "editor" | "providers" | "test">(
+    initialTab || (initialProfileId ? "editor" : "active")
   );
+  const setTab = (next: "active" | "editor" | "providers" | "test") => {
+    setTabState(next);
+    onTabChange?.(next);
+  };
+  useEffect(() => {
+    if (initialTab) setTabState(initialTab);
+  }, [initialTab]);
   const [profiles, setProfiles] = useState<ProfileMeta[]>([]);
   const [activeProfileId, setActiveProfileId] = useState<string | null>(null);
   const [targetId, setTargetId] = useState<string>("__active__");

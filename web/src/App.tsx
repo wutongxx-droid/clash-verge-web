@@ -1,5 +1,6 @@
-import React, { useEffect, useState } from "react";
+import React, { useCallback, useEffect, useState } from "react";
 import { api } from "./api";
+import { navigateHash, parseHashRoute } from "./router";
 import type { AppSettings, CoreStatus, InstanceConfig, PageId } from "./types";
 import { Layout } from "./components/Layout";
 import { LoginPage } from "./components/LoginPage";
@@ -12,21 +13,150 @@ import { RulesPage } from "./pages/RulesPage";
 import { LogsPage } from "./pages/LogsPage";
 import { SettingsPage } from "./pages/SettingsPage";
 
+type ProfilesTab = "profiles" | "nodes" | "groups";
+type InstancesTab = "instances" | "kernels";
+type RulesTab = "active" | "editor" | "providers" | "test";
+
+function normalizeProfilesTab(t?: string): ProfilesTab {
+  return t === "nodes" || t === "groups" ? t : "profiles";
+}
+
+function normalizeInstancesTab(t?: string): InstancesTab {
+  return t === "kernels" ? "kernels" : "instances";
+}
+
+function normalizeRulesTab(t?: string, profileId?: string): RulesTab {
+  if (t === "active" || t === "editor" || t === "providers" || t === "test") {
+    return t;
+  }
+  return profileId ? "editor" : "active";
+}
+
 export const App: React.FC = () => {
   const [authChecked, setAuthChecked] = useState(false);
   const [authenticated, setAuthenticated] = useState(false);
   const [username, setUsername] = useState("admin");
-  const [page, setPage] = useState<PageId>("overview");
-  const [rulesTargetId, setRulesTargetId] = useState<string | null>(null);
-  const [profilesTab, setProfilesTab] = useState<"profiles" | "nodes" | "groups">("profiles");
+
+  const initialParsed = parseHashRoute(window.location.hash);
+  const [page, setPage] = useState<PageId>(initialParsed.route.page);
+  const [rulesTargetId, setRulesTargetId] = useState<string | null>(
+    initialParsed.route.page === "rules" ? initialParsed.route.profileId || null : null
+  );
+  const [rulesTab, setRulesTab] = useState<RulesTab>(() =>
+    normalizeRulesTab(initialParsed.route.tab, initialParsed.route.profileId)
+  );
+  const [profilesTab, setProfilesTab] = useState<ProfilesTab>(() =>
+    initialParsed.route.page === "profiles"
+      ? normalizeProfilesTab(initialParsed.route.tab)
+      : "profiles"
+  );
+  const [instancesTab, setInstancesTab] = useState<InstancesTab>(() =>
+    initialParsed.route.page === "instances"
+      ? normalizeInstancesTab(initialParsed.route.tab)
+      : "instances"
+  );
   const [instances, setInstances] = useState<InstanceConfig[]>([]);
   const [instanceId, setInstanceId] = useState<string>(
-    () => localStorage.getItem("cvw_instance") || "default"
+    () =>
+      initialParsed.route.instanceId ||
+      localStorage.getItem("cvw_instance") ||
+      "default"
   );
   const [core, setCore] = useState<CoreStatus | null>(null);
   const [settings, setSettings] = useState<AppSettings | null>(null);
   const [dark, setDark] = useState(
     () => localStorage.getItem("cvw_theme") === "dark"
+  );
+
+  // Ensure initial hash is canonical (#/overview when empty/invalid)
+  useEffect(() => {
+    if (!initialParsed.valid) {
+      navigateHash(
+        {
+          page: "overview",
+          instanceId,
+        },
+        true
+      );
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Sync React state on browser back/forward or manual hash edits
+  useEffect(() => {
+    const onHashChange = () => {
+      const { route, valid } = parseHashRoute(window.location.hash);
+      if (!valid) {
+        navigateHash({ page: "overview", instanceId }, true);
+        setPage("overview");
+        return;
+      }
+      setPage(route.page);
+      if (route.instanceId && route.instanceId !== instanceId) {
+        setInstanceId(route.instanceId);
+      }
+      if (route.page === "profiles") {
+        setProfilesTab(normalizeProfilesTab(route.tab));
+      } else if (route.page === "instances") {
+        setInstancesTab(normalizeInstancesTab(route.tab));
+      } else if (route.page === "rules") {
+        setRulesTargetId(route.profileId || null);
+        setRulesTab(normalizeRulesTab(route.tab, route.profileId));
+      }
+    };
+    window.addEventListener("hashchange", onHashChange);
+    return () => window.removeEventListener("hashchange", onHashChange);
+  }, [instanceId]);
+
+  const goTo = useCallback(
+    (
+      nextPage: PageId,
+      opts?: { tab?: string; profileId?: string | null; instance?: string; replace?: boolean }
+    ) => {
+      const nextInst = opts?.instance ?? instanceId;
+      setPage(nextPage);
+      if (nextPage === "profiles") {
+        const t = normalizeProfilesTab(opts?.tab);
+        setProfilesTab(t);
+        navigateHash(
+          { page: nextPage, tab: t === "profiles" ? undefined : t, instanceId: nextInst },
+          opts?.replace
+        );
+      } else if (nextPage === "instances") {
+        const t = normalizeInstancesTab(opts?.tab);
+        setInstancesTab(t);
+        navigateHash(
+          { page: nextPage, tab: t === "instances" ? undefined : t, instanceId: nextInst },
+          opts?.replace
+        );
+      } else if (nextPage === "rules") {
+        const pid = opts?.profileId === undefined ? null : opts.profileId;
+        const t = normalizeRulesTab(opts?.tab, pid || undefined);
+        setRulesTargetId(pid);
+        setRulesTab(t);
+        navigateHash(
+          {
+            page: nextPage,
+            tab: t === "active" && !pid ? undefined : t,
+            profileId: pid || undefined,
+            instanceId: nextInst,
+          },
+          opts?.replace
+        );
+      } else {
+        navigateHash({ page: nextPage, instanceId: nextInst }, opts?.replace);
+      }
+    },
+    [instanceId]
+  );
+
+  const selectInstance = useCallback(
+    (id: string) => {
+      setInstanceId(id);
+      const { route } = parseHashRoute(window.location.hash);
+      navigateHash({ ...route, page, instanceId: id }, true);
+    },
+    [page]
   );
 
   useEffect(() => {
@@ -57,7 +187,7 @@ export const App: React.FC = () => {
       .then((list) => {
         setInstances(list);
         if (list.length > 0 && !list.some((i) => i.id === instanceId)) {
-          setInstanceId("default");
+          selectInstance("default");
         }
       })
       .catch(() => {});
@@ -86,6 +216,7 @@ export const App: React.FC = () => {
     refreshSettings();
     const timer = setInterval(() => refreshCore(instanceId), 8000);
     return () => clearInterval(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [authenticated, instanceId]);
 
   if (!authChecked) {
@@ -110,12 +241,12 @@ export const App: React.FC = () => {
   return (
     <Layout
       page={page}
-      onNavigate={setPage}
+      onNavigate={(p) => goTo(p)}
       core={core}
       instances={instances}
       currentInstanceId={instanceId}
       onSelectInstance={(id) => {
-        setInstanceId(id);
+        selectInstance(id);
         refreshCore(id);
       }}
       username={username}
@@ -139,27 +270,38 @@ export const App: React.FC = () => {
       {page === "proxies" && (
         <ProxiesPage
           instanceId={instanceId}
-          onManageGroups={() => {
-            setProfilesTab("groups");
-            setPage("profiles");
-          }}
+          onManageGroups={() => goTo("profiles", { tab: "groups" })}
         />
       )}
       {page === "profiles" && (
         <ProfilesPage
           initialTab={profilesTab}
-          onCoreChanged={() => refreshCore(instanceId)}
-          onOpenRules={(profileId) => {
-            setRulesTargetId(profileId);
-            setPage("rules");
+          onTabChange={(t) => {
+            setProfilesTab(t);
+            navigateHash(
+              { page: "profiles", tab: t === "profiles" ? undefined : t, instanceId },
+              true
+            );
           }}
+          onCoreChanged={() => refreshCore(instanceId)}
+          onOpenRules={(profileId) =>
+            goTo("rules", { tab: "editor", profileId })
+          }
         />
       )}
       {page === "instances" && (
         <InstancesPage
+          initialTab={instancesTab}
+          onTabChange={(t) => {
+            setInstancesTab(t);
+            navigateHash(
+              { page: "instances", tab: t === "instances" ? undefined : t, instanceId },
+              true
+            );
+          }}
           currentInstanceId={instanceId}
           onSelectInstance={(id) => {
-            setInstanceId(id);
+            selectInstance(id);
             refreshCore(id);
           }}
           onChanged={() => refreshCore(instanceId)}
@@ -169,7 +311,20 @@ export const App: React.FC = () => {
       {page === "rules" && (
         <RulesPage
           instanceId={instanceId}
+          initialTab={rulesTab}
           initialProfileId={rulesTargetId}
+          onTabChange={(t) => {
+            setRulesTab(t);
+            navigateHash(
+              {
+                page: "rules",
+                tab: t === "active" && !rulesTargetId ? undefined : t,
+                profileId: rulesTargetId || undefined,
+                instanceId,
+              },
+              true
+            );
+          }}
           onCoreChanged={() => refreshCore(instanceId)}
         />
       )}
