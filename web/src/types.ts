@@ -151,6 +151,28 @@ export interface AppSettings {
   auto_backup_enabled?: boolean;
   auto_backup_interval_hours?: number;
   auto_backup_keep?: number;
+  mcp_enabled?: boolean;
+}
+
+export interface McpTokenRecord {
+  id: string;
+  name: string;
+  token_prefix: string;
+  enabled: boolean;
+  created_at: number;
+  last_used_at?: number | null;
+}
+
+export interface McpAuditRecord {
+  id: number;
+  ts: number;
+  token_id: string;
+  token_name: string;
+  tool_name: string;
+  instance_id: string;
+  ok: boolean;
+  duration_ms: number;
+  error_msg: string;
 }
 
 export interface BackupEntry {

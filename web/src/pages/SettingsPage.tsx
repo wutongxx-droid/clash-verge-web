@@ -15,6 +15,7 @@ import {
   Camera,
 } from "lucide-react";
 import { api, formatBytes, formatTime } from "../api";
+import { McpSettingsCard } from "../components/McpSettingsCard";
 import type {
   AppSettings,
   BackupEntry,
@@ -924,6 +925,16 @@ export const SettingsPage: React.FC<Props> = ({
           )}
         </div>
       </div>
+
+      {/* MCP Server */}
+      <McpSettingsCard
+        settings={form}
+        onSettingsChanged={(s) => {
+          setForm(s);
+          onSaved(s);
+        }}
+        onNotify={notify}
+      />
 
       {/* Account & Sessions */}
       <div className="grid gap-4 lg:grid-cols-2">

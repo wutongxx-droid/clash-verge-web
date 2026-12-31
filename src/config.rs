@@ -135,6 +135,7 @@ pub struct AppSettings {
     pub auto_backup_enabled: bool,
     pub auto_backup_interval_hours: u64,
     pub auto_backup_keep: usize,
+    pub mcp_enabled: bool,
 }
 
 impl Default for AppSettings {
@@ -176,6 +177,7 @@ impl Default for AppSettings {
             auto_backup_enabled: false,
             auto_backup_interval_hours: 24,
             auto_backup_keep: 7,
+            mcp_enabled: false,
         }
     }
 }
@@ -533,6 +535,32 @@ impl Default for InstanceConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
+pub struct McpTokenRecord {
+    pub id: String,
+    pub name: String,
+    pub token_prefix: String,
+    pub token_hash: String,
+    pub enabled: bool,
+    pub created_at: i64,
+    pub last_used_at: Option<i64>,
+}
+
+impl Default for McpTokenRecord {
+    fn default() -> Self {
+        Self {
+            id: Uuid::new_v4().to_string(),
+            name: String::new(),
+            token_prefix: String::new(),
+            token_hash: String::new(),
+            enabled: true,
+            created_at: now_ts(),
+            last_used_at: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct StoreData {
     pub settings: AppSettings,
     pub active_profile_id: Option<String>,
@@ -542,6 +570,7 @@ pub struct StoreData {
     pub custom_groups: Vec<CustomGroupConfig>,
     pub kernels: Vec<KernelEntry>,
     pub instances: Vec<InstanceConfig>,
+    pub mcp_tokens: Vec<McpTokenRecord>,
     pub global_enhancements: EnhancementSet,
 }
 
@@ -556,6 +585,7 @@ impl Default for StoreData {
             custom_groups: Vec::new(),
             kernels: Vec::new(),
             instances: Vec::new(),
+            mcp_tokens: Vec::new(),
             global_enhancements: EnhancementSet::with_defaults(),
         }
     }

@@ -3,6 +3,7 @@ mod backup;
 mod config;
 mod js_engine;
 mod kernels;
+mod mcp;
 mod mihomo;
 mod profiles;
 mod proxy_api;

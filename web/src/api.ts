@@ -14,6 +14,8 @@ import type {
   KernelReleaseItem,
   LogsHistoryResponse,
   ManualNode,
+  McpAuditRecord,
+  McpTokenRecord,
   ProfileMeta,
   RuleProviderItem,
   RulesDetailResponse,
@@ -249,6 +251,27 @@ export const api = {
     req<{ ok: boolean }>(`/api/backup/auto/${encodeURIComponent(name)}`, {
       method: "DELETE",
     }),
+
+  // MCP management
+  listMcpTokens: () => req<McpTokenRecord[]>("/api/mcp/tokens"),
+  createMcpToken: (name: string) =>
+    req<{ token: string; record: McpTokenRecord }>("/api/mcp/tokens", {
+      method: "POST",
+      body: JSON.stringify({ name }),
+    }),
+  updateMcpToken: (id: string, payload: { name?: string; enabled?: boolean }) =>
+    req<McpTokenRecord>(`/api/mcp/tokens/${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }),
+  deleteMcpToken: (id: string) =>
+    req<{ ok: boolean }>(`/api/mcp/tokens/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    }),
+  listMcpAudit: (limit = 100) =>
+    req<McpAuditRecord[]>(`/api/mcp/audit?limit=${encodeURIComponent(String(limit))}`),
+  clearMcpAudit: () =>
+    req<{ ok: boolean }>("/api/mcp/audit", { method: "DELETE" }),
   importFullBackup: (file: File) => {
     const fd = new FormData();
     fd.append("file", file);
