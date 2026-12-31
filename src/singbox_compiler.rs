@@ -995,25 +995,19 @@ pub async fn localize_singbox_rulesets(
     compiled: &mut CompileResult,
     cache_dir: &std::path::Path,
     direct_client: &reqwest::Client,
-    proxy_port: u16,
+    local_proxy: Option<reqwest::Proxy>,
 ) {
     if compiled.remote_rulesets.is_empty() {
         return;
     }
     let _ = std::fs::create_dir_all(cache_dir);
-    let proxy_client = if proxy_port > 0 {
-        reqwest::Proxy::all(format!("http://127.0.0.1:{}", proxy_port))
+    let proxy_client = local_proxy.and_then(|p| {
+        reqwest::Client::builder()
+            .proxy(p)
+            .timeout(std::time::Duration::from_secs(20))
+            .build()
             .ok()
-            .and_then(|p| {
-                reqwest::Client::builder()
-                    .proxy(p)
-                    .timeout(std::time::Duration::from_secs(20))
-                    .build()
-                    .ok()
-            })
-    } else {
-        None
-    };
+    });
 
     let mut local_paths: std::collections::HashMap<String, String> =
         std::collections::HashMap::new();

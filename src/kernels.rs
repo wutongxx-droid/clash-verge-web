@@ -107,24 +107,16 @@ pub fn resolve_kernel_path(
     None
 }
 
-fn build_proxy_client(state: &AppState) -> reqwest::Client {
-    let port = {
-        // Use try_read fallback or simple blocking-safe default; callers pass port directly when needed
-        match state.store.try_read() {
-            Ok(s) => s.settings.mixed_port,
-            Err(_) => 0,
-        }
-    };
-    if port > 0 {
-        if let Ok(p) = reqwest::Proxy::all(format!("http://127.0.0.1:{}", port)) {
-            if let Ok(c) = reqwest::Client::builder()
-                .proxy(p)
-                .timeout(std::time::Duration::from_secs(120))
-                .user_agent("clash-verge-web/0.3")
-                .build()
-            {
-                return c;
-            }
+async fn build_proxy_client(state: &AppState) -> reqwest::Client {
+    let settings = state.store.read().await.settings.clone();
+    if let Some(p) = crate::config::build_local_reqwest_proxy(&settings) {
+        if let Ok(c) = reqwest::Client::builder()
+            .proxy(p)
+            .timeout(std::time::Duration::from_secs(120))
+            .user_agent("clash-verge-web/0.4")
+            .build()
+        {
+            return c;
         }
     }
     state.http_client.clone()
@@ -147,7 +139,7 @@ pub async fn fetch_available_releases(state: &AppState, engine: &EngineType) -> 
         ),
     };
 
-    let client = build_proxy_client(state);
+    let client = build_proxy_client(state).await;
     let mut req = client.get(repo_url);
     if let Ok(tok) = std::env::var("GITHUB_TOKEN") {
         if !tok.trim().is_empty() {
@@ -243,7 +235,7 @@ pub async fn download_and_install_kernel(
     name: String,
     download_url: &str,
 ) -> Result<KernelEntry> {
-    let client = build_proxy_client(state);
+    let client = build_proxy_client(state).await;
     let bytes = match client.get(download_url).send().await {
         Ok(r) if r.status().is_success() => r.bytes().await?,
         _ => state

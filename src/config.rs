@@ -756,6 +756,40 @@ pub fn validate_cidr(raw: &str) -> Result<()> {
     Ok(())
 }
 
+pub fn local_proxy_url(settings: &AppSettings) -> Option<String> {
+    if settings.mixed_port == 0 {
+        return None;
+    }
+    if settings.proxy_auth_enabled {
+        let user = settings.proxy_auth_username.trim();
+        let pass = &settings.proxy_auth_password;
+        if !user.is_empty() && !pass.is_empty() {
+            return Some(format!(
+                "http://{}:{}@127.0.0.1:{}",
+                urlencoding::encode(user),
+                urlencoding::encode(pass),
+                settings.mixed_port
+            ));
+        }
+    }
+    Some(format!("http://127.0.0.1:{}", settings.mixed_port))
+}
+
+pub fn build_local_reqwest_proxy(settings: &AppSettings) -> Option<reqwest::Proxy> {
+    if settings.mixed_port == 0 {
+        return None;
+    }
+    let proxy = reqwest::Proxy::all(format!("http://127.0.0.1:{}", settings.mixed_port)).ok()?;
+    if settings.proxy_auth_enabled {
+        let user = settings.proxy_auth_username.trim();
+        let pass = &settings.proxy_auth_password;
+        if !user.is_empty() && !pass.is_empty() {
+            return Some(proxy.basic_auth(user, pass));
+        }
+    }
+    Some(proxy)
+}
+
 pub fn validate_cidr_list(items: &[String]) -> Result<()> {
     for raw in items {
         let s = raw.trim();
@@ -782,5 +816,30 @@ mod tests {
         assert!(validate_cidr_list(&["192.168.1.1".to_string()]).is_err());
         assert!(validate_cidr_list(&["192.168.0.0/33".to_string()]).is_err());
         assert!(validate_cidr_list(&["not-an-ip/24".to_string()]).is_err());
+    }
+
+    #[test]
+    fn test_local_proxy_url_with_and_without_auth() {
+        let mut s = AppSettings::default();
+        s.mixed_port = 17890;
+        s.proxy_auth_enabled = false;
+        assert_eq!(
+            local_proxy_url(&s).as_deref(),
+            Some("http://127.0.0.1:17890")
+        );
+        assert!(build_local_reqwest_proxy(&s).is_some());
+
+        s.proxy_auth_enabled = true;
+        s.proxy_auth_username = "alice".to_string();
+        s.proxy_auth_password = "p@ss:word/1".to_string();
+        assert_eq!(
+            local_proxy_url(&s).as_deref(),
+            Some("http://alice:p%40ss%3Aword%2F1@127.0.0.1:17890")
+        );
+        assert!(build_local_reqwest_proxy(&s).is_some());
+
+        s.mixed_port = 0;
+        assert!(local_proxy_url(&s).is_none());
+        assert!(build_local_reqwest_proxy(&s).is_none());
     }
 }
