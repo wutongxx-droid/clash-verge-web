@@ -8,7 +8,12 @@ use crate::backup::{
 };
 use crate::config::{
     validate_cidr_list, AppSettings, CollectionConfig, CustomGroupConfig, EngineType,
-    EnhancementSet, InstanceConfig, ManualNode, ProfileMeta, ProfileType, RuleProviderItem,
+    EnhancementSet, InstanceConfig, ManualNode, McpTokenRecord, ProfileMeta, ProfileType,
+    RuleProviderItem,
+};
+use crate::mcp::{
+    build_mcp_service, hash_mcp_token, mcp_auth_middleware, sanitize_json_secrets,
+    sanitize_yaml_secrets,
 };
 use crate::kernels::{
     delete_kernel, detect_engine_from_binary, download_and_install_kernel, fetch_available_releases,
@@ -35,7 +40,7 @@ use axum::{
     http::{header, HeaderMap, StatusCode, Uri},
     middleware,
     response::{IntoResponse, Response},
-    routing::{any, delete, get, post, put},
+    routing::{any, delete, get, patch, post, put},
     Json, Router,
 };
 use rust_embed::RustEmbed;
@@ -164,13 +169,31 @@ pub fn build_router(state: AppState) -> Router {
         .route("/logs/history", get(get_logs_history))
         .route("/logs/clear", delete(delete_logs_clear))
         .route("/logs/download", get(get_logs_download))
+        // MCP management (protected by Web admin session)
+        .route("/mcp/tokens", get(list_mcp_tokens).post(create_mcp_token))
+        .route(
+            "/mcp/tokens/:id",
+            patch(update_mcp_token).delete(delete_mcp_token),
+        )
+        .route(
+            "/mcp/audit",
+            get(get_mcp_audit).delete(delete_mcp_audit),
+        )
         // Same-origin Mihomo controller proxy (REST + WebSocket)
         .route("/clash-ws/*path", get(proxy_ws))
         .route("/clash/*path", any(proxy_http))
         .route_layer(middleware::from_fn_with_state(state.clone(), require_auth));
 
+    let mcp_router = Router::new()
+        .nest_service("/mcp", build_mcp_service(state.clone()))
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            mcp_auth_middleware,
+        ));
+
     Router::new()
         .nest("/api", api)
+        .merge(mcp_router)
         .fallback(serve_spa)
         .layer(CompressionLayer::new())
         .with_state(state)
@@ -764,64 +787,6 @@ async fn post_instance_restart(State(state): State<AppState>, Path(id): Path<Str
     match apply_instance(&state, &id).await {
         Ok(_) => Json(instance_status(&state, &id).await).into_response(),
         Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
-    }
-}
-
-fn sanitize_json_secrets(val: &mut serde_json::Value) {
-    match val {
-        serde_json::Value::Object(map) => {
-            for (k, v) in map.iter_mut() {
-                if matches!(
-                    k.as_str(),
-                    "secret" | "password" | "pre_shared_key" | "private_key" | "private_key_passphrase"
-                ) {
-                    if !v.as_str().map(|s| s.is_empty()).unwrap_or(false) {
-                        *v = serde_json::json!("***");
-                    }
-                } else {
-                    sanitize_json_secrets(v);
-                }
-            }
-        }
-        serde_json::Value::Array(arr) => {
-            for item in arr.iter_mut() {
-                sanitize_json_secrets(item);
-            }
-        }
-        _ => {}
-    }
-}
-
-fn sanitize_yaml_secrets(val: &mut YamlValue) {
-    match val {
-        YamlValue::Mapping(map) => {
-            for (k, v) in map.iter_mut() {
-                let key = k.as_str().unwrap_or("");
-                if matches!(
-                    key,
-                    "secret" | "password" | "private-key" | "psk" | "auth-str" | "uuid"
-                ) {
-                    *v = YamlValue::String("***".to_string());
-                } else if key == "authentication" {
-                    if let YamlValue::Sequence(seq) = v {
-                        for item in seq.iter_mut() {
-                            if let Some(s) = item.as_str() {
-                                let user = s.split_once(':').map(|(u, _)| u).unwrap_or("user");
-                                *item = YamlValue::String(format!("{}:***", user));
-                            }
-                        }
-                    }
-                } else {
-                    sanitize_yaml_secrets(v);
-                }
-            }
-        }
-        YamlValue::Sequence(seq) => {
-            for item in seq.iter_mut() {
-                sanitize_yaml_secrets(item);
-            }
-        }
-        _ => {}
     }
 }
 
@@ -1895,6 +1860,129 @@ async fn post_telemetry_compact(State(state): State<AppState>) -> impl IntoRespo
         "ok": true,
         "info": telemetry_db_info_json(&state),
     }))
+}
+
+// --- MCP Management ---
+
+fn mcp_token_public_json(t: &McpTokenRecord) -> serde_json::Value {
+    serde_json::json!({
+        "id": t.id,
+        "name": t.name,
+        "token_prefix": t.token_prefix,
+        "enabled": t.enabled,
+        "created_at": t.created_at,
+        "last_used_at": t.last_used_at,
+    })
+}
+
+async fn list_mcp_tokens(State(state): State<AppState>) -> impl IntoResponse {
+    let store = state.store.read().await;
+    let items: Vec<_> = store.mcp_tokens.iter().map(mcp_token_public_json).collect();
+    Json(items)
+}
+
+#[derive(Deserialize)]
+struct CreateMcpTokenReq {
+    name: String,
+}
+
+async fn create_mcp_token(
+    State(state): State<AppState>,
+    Json(req): Json<CreateMcpTokenReq>,
+) -> Response {
+    let name = req.name.trim().to_string();
+    if name.is_empty() {
+        return err_resp(StatusCode::BAD_REQUEST, "Token 名称不能为空");
+    }
+    let raw_token = format!(
+        "cvw_{}{}",
+        Uuid::new_v4().simple(),
+        &Uuid::new_v4().simple().to_string()[..12]
+    );
+    let prefix = raw_token.chars().take(12).collect::<String>();
+    let record = McpTokenRecord {
+        id: format!("mcp-{}", &Uuid::new_v4().simple().to_string()[..8]),
+        name,
+        token_prefix: prefix,
+        token_hash: hash_mcp_token(&raw_token),
+        enabled: true,
+        created_at: crate::config::now_ts(),
+        last_used_at: None,
+    };
+    {
+        let mut store = state.store.write().await;
+        store.mcp_tokens.push(record.clone());
+        if let Err(e) = state.paths.save_store(&store) {
+            return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e);
+        }
+    }
+    Json(serde_json::json!({
+        "token": raw_token,
+        "record": mcp_token_public_json(&record),
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct UpdateMcpTokenReq {
+    name: Option<String>,
+    enabled: Option<bool>,
+}
+
+async fn update_mcp_token(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<UpdateMcpTokenReq>,
+) -> Response {
+    let mut store = state.store.write().await;
+    let Some(tk) = store.mcp_tokens.iter_mut().find(|t| t.id == id) else {
+        return err_resp(StatusCode::NOT_FOUND, "MCP token not found");
+    };
+    if let Some(n) = req.name.filter(|s| !s.trim().is_empty()) {
+        tk.name = n.trim().to_string();
+    }
+    if let Some(en) = req.enabled {
+        tk.enabled = en;
+    }
+    let out = mcp_token_public_json(tk);
+    if let Err(e) = state.paths.save_store(&store) {
+        return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e);
+    }
+    Json(out).into_response()
+}
+
+async fn delete_mcp_token(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    let mut store = state.store.write().await;
+    store.mcp_tokens.retain(|t| t.id != id);
+    if let Err(e) = state.paths.save_store(&store) {
+        return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e);
+    }
+    Json(serde_json::json!({ "ok": true })).into_response()
+}
+
+#[derive(Deserialize)]
+struct McpAuditQuery {
+    limit: Option<usize>,
+}
+
+async fn get_mcp_audit(
+    State(state): State<AppState>,
+    axum::extract::Query(q): axum::extract::Query<McpAuditQuery>,
+) -> impl IntoResponse {
+    let limit = q.limit.unwrap_or(100).min(500);
+    let tel = state.telemetry.clone();
+    let rows = tokio::task::spawn_blocking(move || tel.query_mcp_audit(limit))
+        .await
+        .unwrap_or_default();
+    Json(rows)
+}
+
+async fn delete_mcp_audit(State(state): State<AppState>) -> impl IntoResponse {
+    state.telemetry.clear_mcp_audit();
+    Json(serde_json::json!({ "ok": true }))
 }
 
 // --- Telemetry & Logs History (instance-aware) ---

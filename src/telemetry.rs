@@ -14,6 +14,20 @@ const RETENTION_MIN_WINDOW: i64 = 86400; // 24 h
 const RETENTION_DAYS: i64 = 30;
 const MAX_INFO_LOGS: i64 = 10_000;
 const MAX_DEBUG_LOGS: i64 = 1_000;
+const MAX_MCP_AUDIT_LOGS: i64 = 2_000;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpAuditRecord {
+    pub id: u64,
+    pub ts: i64,
+    pub token_id: String,
+    pub token_name: String,
+    pub tool_name: String,
+    pub instance_id: String,
+    pub ok: bool,
+    pub duration_ms: u64,
+    pub error_msg: String,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TrafficPoint {
@@ -87,6 +101,17 @@ enum DbWrite {
     ClearLogs {
         instance_id: String,
     },
+    McpAudit {
+        ts: i64,
+        token_id: String,
+        token_name: String,
+        tool_name: String,
+        instance_id: String,
+        ok: bool,
+        duration_ms: u64,
+        error_msg: String,
+    },
+    ClearMcpAudit,
     Prune {
         now: i64,
     },
@@ -234,6 +259,20 @@ fn init_db(path: &Path) -> rusqlite::Result<Connection> {
         );
 
         CREATE INDEX IF NOT EXISTS idx_logs_inst_level_id ON logs(instance_id, level, id DESC);
+
+        CREATE TABLE IF NOT EXISTS mcp_audit_logs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            ts INTEGER NOT NULL,
+            token_id TEXT NOT NULL,
+            token_name TEXT NOT NULL,
+            tool_name TEXT NOT NULL,
+            instance_id TEXT NOT NULL DEFAULT 'default',
+            ok INTEGER NOT NULL DEFAULT 1,
+            duration_ms INTEGER NOT NULL DEFAULT 0,
+            error_msg TEXT NOT NULL DEFAULT ''
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_mcp_audit_id ON mcp_audit_logs(id DESC);
         ",
     )?;
     Ok(conn)
@@ -298,6 +337,34 @@ fn spawn_db_writer(db_path: PathBuf, mut rx: mpsc::UnboundedReceiver<DbWrite>) {
                             params![instance_id],
                         );
                     }
+                    DbWrite::McpAudit {
+                        ts,
+                        token_id,
+                        token_name,
+                        tool_name,
+                        instance_id,
+                        ok,
+                        duration_ms,
+                        error_msg,
+                    } => {
+                        let _ = conn.execute(
+                            "INSERT INTO mcp_audit_logs (ts, token_id, token_name, tool_name, instance_id, ok, duration_ms, error_msg)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                            params![
+                                ts,
+                                token_id,
+                                token_name,
+                                tool_name,
+                                instance_id,
+                                if ok { 1i64 } else { 0i64 },
+                                duration_ms as i64,
+                                error_msg
+                            ],
+                        );
+                    }
+                    DbWrite::ClearMcpAudit => {
+                        let _ = conn.execute("DELETE FROM mcp_audit_logs", []);
+                    }
                     DbWrite::Prune { now } => {
                         let _ = conn.execute(
                             "DELETE FROM traffic_sec WHERE ts < ?1",
@@ -335,6 +402,12 @@ fn spawn_db_writer(db_path: PathBuf, mut rx: mpsc::UnboundedReceiver<DbWrite>) {
                                 params![iid, MAX_DEBUG_LOGS],
                             );
                         }
+                        let _ = conn.execute(
+                            "DELETE FROM mcp_audit_logs WHERE id NOT IN (
+                               SELECT id FROM mcp_audit_logs ORDER BY id DESC LIMIT ?1
+                             )",
+                            params![MAX_MCP_AUDIT_LOGS],
+                        );
                     }
                     DbWrite::Checkpoint => {
                         if let Err(e) = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);") {
@@ -565,6 +638,59 @@ impl TelemetryHandle {
         let _ = self.tx.send(DbWrite::ClearLogs {
             instance_id: instance_id.to_string(),
         });
+    }
+
+    pub fn log_mcp_audit(
+        &self,
+        token_id: String,
+        token_name: String,
+        tool_name: String,
+        instance_id: String,
+        ok: bool,
+        duration_ms: u64,
+        error_msg: String,
+    ) {
+        let _ = self.tx.send(DbWrite::McpAudit {
+            ts: now_ts(),
+            token_id,
+            token_name,
+            tool_name,
+            instance_id,
+            ok,
+            duration_ms,
+            error_msg,
+        });
+    }
+
+    pub fn query_mcp_audit(&self, limit: usize) -> Vec<McpAuditRecord> {
+        let Ok(conn) = self.open_ro() else {
+            return Vec::new();
+        };
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT id, ts, token_id, token_name, tool_name, instance_id, ok, duration_ms, error_msg
+             FROM mcp_audit_logs ORDER BY id DESC LIMIT ?1",
+        ) else {
+            return Vec::new();
+        };
+        stmt.query_map(params![limit as i64], |row| {
+            Ok(McpAuditRecord {
+                id: row.get::<_, i64>(0)?.max(0) as u64,
+                ts: row.get(1)?,
+                token_id: row.get(2)?,
+                token_name: row.get(3)?,
+                tool_name: row.get(4)?,
+                instance_id: row.get(5)?,
+                ok: row.get::<_, i64>(6)? != 0,
+                duration_ms: row.get::<_, i64>(7)?.max(0) as u64,
+                error_msg: row.get(8)?,
+            })
+        })
+        .map(|rows| rows.filter_map(|r| r.ok()).collect())
+        .unwrap_or_default()
+    }
+
+    pub fn clear_mcp_audit(&self) {
+        let _ = self.tx.send(DbWrite::ClearMcpAudit);
     }
 
     pub fn request_compact(&self) {
