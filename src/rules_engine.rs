@@ -582,9 +582,14 @@ pub fn builtin_custom_group_presets() -> Vec<CustomGroupConfig> {
         exclude: "(?i)(剩余流量|套餐到期|官网|失联|防丢|过期|到期|流量|重置|地址|群组|通知|客服)".to_string(),
         is_regex: false,
         url: "https://www.gstatic.com/generate_204".to_string(),
-        interval: 300,
-        tolerance: 50,
+        interval: 120,
+        tolerance: 30,
         lazy: true,
+        timeout: 3000,
+        max_failed_times: 2,
+        expected_status: "204".to_string(),
+        interrupt_exist_connections: false,
+        idle_timeout: 0,
         inject_into_select: true,
     };
     vec![
@@ -757,6 +762,25 @@ pub fn inject_custom_groups(doc: &mut YamlValue, custom_groups: &[CustomGroupCon
                 g.insert(
                     YamlValue::String("tolerance".to_string()),
                     YamlValue::Number(cg.tolerance.into()),
+                );
+            }
+            if cg.timeout > 0 {
+                g.insert(
+                    YamlValue::String("timeout".to_string()),
+                    YamlValue::Number(cg.timeout.into()),
+                );
+            }
+            if cg.max_failed_times > 0 {
+                g.insert(
+                    YamlValue::String("max-failed-times".to_string()),
+                    YamlValue::Number(cg.max_failed_times.into()),
+                );
+            }
+            let exp = cg.expected_status.trim();
+            if !exp.is_empty() {
+                g.insert(
+                    YamlValue::String("expected-status".to_string()),
+                    YamlValue::String(exp.to_string()),
                 );
             }
         }

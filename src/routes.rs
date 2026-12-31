@@ -1563,6 +1563,11 @@ async fn update_custom_group(
         g.interval = incoming.interval.max(30);
         g.tolerance = incoming.tolerance;
         g.lazy = incoming.lazy;
+        g.timeout = incoming.timeout;
+        g.max_failed_times = incoming.max_failed_times;
+        g.expected_status = incoming.expected_status.trim().to_string();
+        g.interrupt_exist_connections = incoming.interrupt_exist_connections;
+        g.idle_timeout = incoming.idle_timeout;
         g.inject_into_select = incoming.inject_into_select;
         let cloned = g.clone();
         if let Err(e) = state.paths.save_store(&store) {
