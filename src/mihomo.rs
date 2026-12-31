@@ -712,14 +712,11 @@ pub async fn start_core(state: &AppState) -> Result<CoreStatus> {
 
 pub async fn check_latest_mihomo_release(state: &AppState) -> Result<serde_json::Value> {
     let settings = state.store.read().await.settings.clone();
-    let client = if settings.mixed_port > 0 {
+    let client = if let Some(proxy) = crate::config::build_local_reqwest_proxy(&settings) {
         reqwest::Client::builder()
-            .proxy(reqwest::Proxy::all(format!(
-                "http://127.0.0.1:{}",
-                settings.mixed_port
-            ))?)
+            .proxy(proxy)
             .timeout(std::time::Duration::from_secs(15))
-            .user_agent("clash-verge-web/0.3")
+            .user_agent("clash-verge-web/0.4")
             .build()
             .unwrap_or_else(|_| state.http_client.clone())
     } else {
@@ -784,15 +781,16 @@ pub async fn check_latest_mihomo_release(state: &AppState) -> Result<serde_json:
 
 pub async fn update_mihomo_binary(state: &AppState, download_url: &str) -> Result<CoreStatus> {
     let settings = state.store.read().await.settings.clone();
-    let client = reqwest::Client::builder()
-        .proxy(reqwest::Proxy::all(format!(
-            "http://127.0.0.1:{}",
-            settings.mixed_port
-        ))?)
-        .timeout(std::time::Duration::from_secs(120))
-        .user_agent("clash-verge-web/0.3")
-        .build()
-        .unwrap_or_else(|_| state.http_client.clone());
+    let client = if let Some(proxy) = crate::config::build_local_reqwest_proxy(&settings) {
+        reqwest::Client::builder()
+            .proxy(proxy)
+            .timeout(std::time::Duration::from_secs(120))
+            .user_agent("clash-verge-web/0.4")
+            .build()
+            .unwrap_or_else(|_| state.http_client.clone())
+    } else {
+        state.http_client.clone()
+    };
 
     let bytes = match client.get(download_url).send().await {
         Ok(r) if r.status().is_success() => r.bytes().await?,

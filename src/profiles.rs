@@ -1091,11 +1091,12 @@ pub async fn compose_instance_config(
                 &rule_providers,
             );
             let cache_dir = state.paths.root.join("singbox-rulesets");
+            let local_proxy = crate::config::build_local_reqwest_proxy(&settings);
             crate::singbox_compiler::localize_singbox_rulesets(
                 &mut compiled,
                 &cache_dir,
                 &state.http_client,
-                settings.mixed_port,
+                local_proxy,
             )
             .await;
             let json_bytes = serde_json::to_vec_pretty(&compiled.json)?;
@@ -1211,7 +1212,7 @@ pub async fn fetch_remote_profile(
     };
 
     let primary_proxy = if meta.self_proxy {
-        Some(format!("http://127.0.0.1:{}", settings.mixed_port))
+        crate::config::local_proxy_url(&settings)
     } else if let Some(cp) = meta.custom_proxy.as_ref().filter(|s| !s.trim().is_empty()) {
         Some(cp.trim().to_string())
     } else {
@@ -1222,12 +1223,16 @@ pub async fn fetch_remote_profile(
         Ok(r) if r.status().is_success() => r,
         Ok(r) => return Err(anyhow!("HTTP {}", r.status())),
         Err(first_err) => {
-            // If direct failed and we didn't try proxy yet, fallback through our own mixed port
-            if primary_proxy.is_none() && settings.mixed_port > 0 {
-                let fallback = build_client(Some(format!("http://127.0.0.1:{}", settings.mixed_port)))?;
-                match fallback.get(url).send().await {
-                    Ok(r) if r.status().is_success() => r,
-                    _ => return Err(anyhow!("fetch failed: {}", first_err)),
+            // If direct failed and we didn't try proxy yet, fallback through our own mixed port (with auth if enabled)
+            if primary_proxy.is_none() {
+                if let Some(local_url) = crate::config::local_proxy_url(&settings) {
+                    let fallback = build_client(Some(local_url))?;
+                    match fallback.get(url).send().await {
+                        Ok(r) if r.status().is_success() => r,
+                        _ => return Err(anyhow!("fetch failed: {}", first_err)),
+                    }
+                } else {
+                    return Err(anyhow!("fetch failed: {}", first_err));
                 }
             } else {
                 return Err(anyhow!("fetch failed: {}", first_err));
