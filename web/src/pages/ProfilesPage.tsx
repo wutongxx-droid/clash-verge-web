@@ -64,9 +64,14 @@ const DEFAULT_COLLECTION: CollectionConfig = {
   exclude_regex:
     "(?i)(剩余流量|套餐到期|官网|失联|防丢|过期|到期|流量|重置|地址|群组|通知|客服)",
   test_url: "https://www.gstatic.com/generate_204",
-  test_interval: 300,
-  test_tolerance: 50,
+  test_interval: 120,
+  test_tolerance: 30,
   test_lazy: true,
+  test_timeout: 3000,
+  test_max_failed_times: 2,
+  test_expected_status: "204",
+  test_interrupt_exist_connections: false,
+  test_idle_timeout: 0,
   default_match_group: "手动选择",
 };
 
@@ -935,7 +940,7 @@ export const ProfilesPage: React.FC<{
                   <input
                     type="number"
                     min={0}
-                    value={editingProfile.collection.test_tolerance ?? 50}
+                    value={editingProfile.collection.test_tolerance ?? 30}
                     onChange={(e) =>
                       setEditingProfile({
                         ...editingProfile,
@@ -948,8 +953,238 @@ export const ProfilesPage: React.FC<{
                     className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-950"
                   />
                 </div>
-                <div className="flex items-end pb-1.5">
-                  <label className="flex items-center gap-1.5 text-[11px]">
+                <div>
+                  <label className="mb-1 block text-[11px] text-slate-600 dark:text-slate-300">
+                    测速间隔（秒，最小 30）
+                  </label>
+                  <input
+                    type="number"
+                    min={30}
+                    value={editingProfile.collection.test_interval ?? 120}
+                    onChange={(e) =>
+                      setEditingProfile({
+                        ...editingProfile,
+                        collection: {
+                          ...editingProfile.collection!,
+                          test_interval: Math.max(30, Number(e.target.value) || 30),
+                        },
+                      })
+                    }
+                    className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-950"
+                  />
+                </div>
+              </div>
+              <div className="space-y-2 rounded-lg border border-slate-200/80 bg-white/70 p-2.5 dark:border-slate-700/70 dark:bg-slate-900/50">
+                <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
+                  <span className="text-slate-500">测速预设：</span>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setEditingProfile({
+                        ...editingProfile,
+                        collection: {
+                          ...editingProfile.collection!,
+                          test_interval: 60,
+                          test_tolerance: 20,
+                          test_timeout: 3000,
+                          test_max_failed_times: 2,
+                          test_expected_status: "204",
+                          test_lazy: false,
+                          test_interrupt_exist_connections: true,
+                        },
+                      })
+                    }
+                    className="rounded border border-rose-200 bg-rose-50 px-2 py-0.5 font-medium text-rose-700 dark:border-rose-800/60 dark:bg-rose-950/50 dark:text-rose-300"
+                  >
+                    敏感切换
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setEditingProfile({
+                        ...editingProfile,
+                        collection: {
+                          ...editingProfile.collection!,
+                          test_interval: 120,
+                          test_tolerance: 30,
+                          test_timeout: 3000,
+                          test_max_failed_times: 2,
+                          test_expected_status: "204",
+                          test_lazy: true,
+                          test_interrupt_exist_connections: false,
+                        },
+                      })
+                    }
+                    className="rounded border border-indigo-200 bg-indigo-50 px-2 py-0.5 font-medium text-indigo-700 dark:border-indigo-800/60 dark:bg-indigo-950/50 dark:text-indigo-300"
+                  >
+                    均衡
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setEditingProfile({
+                        ...editingProfile,
+                        collection: {
+                          ...editingProfile.collection!,
+                          test_interval: 300,
+                          test_tolerance: 80,
+                          test_timeout: 5000,
+                          test_max_failed_times: 5,
+                          test_expected_status: "204",
+                          test_lazy: true,
+                          test_interrupt_exist_connections: false,
+                        },
+                      })
+                    }
+                    className="rounded border border-emerald-200 bg-emerald-50 px-2 py-0.5 font-medium text-emerald-700 dark:border-emerald-800/60 dark:bg-emerald-950/50 dark:text-emerald-300"
+                  >
+                    省流稳定
+                  </button>
+                </div>
+                <div>
+                  <div className="mb-1 flex flex-wrap items-center justify-between gap-2">
+                    <label className="text-[11px] text-slate-600 dark:text-slate-300">
+                      测速 URL
+                    </label>
+                    <div className="flex gap-1.5 text-[10px]">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setEditingProfile({
+                            ...editingProfile,
+                            collection: {
+                              ...editingProfile.collection!,
+                              test_url: "https://cp.cloudflare.com/generate_204",
+                            },
+                          })
+                        }
+                        className="rounded border border-slate-200 px-1.5 py-0.5 text-slate-500 hover:border-indigo-400 hover:text-indigo-600 dark:border-slate-700"
+                      >
+                        Cloudflare 204
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setEditingProfile({
+                            ...editingProfile,
+                            collection: {
+                              ...editingProfile.collection!,
+                              test_url: "https://www.gstatic.com/generate_204",
+                            },
+                          })
+                        }
+                        className="rounded border border-slate-200 px-1.5 py-0.5 text-slate-500 hover:border-indigo-400 hover:text-indigo-600 dark:border-slate-700"
+                      >
+                        Google gstatic
+                      </button>
+                    </div>
+                  </div>
+                  <input
+                    value={editingProfile.collection.test_url || ""}
+                    onChange={(e) =>
+                      setEditingProfile({
+                        ...editingProfile,
+                        collection: {
+                          ...editingProfile.collection!,
+                          test_url: e.target.value,
+                        },
+                      })
+                    }
+                    className="mono w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-950"
+                  />
+                </div>
+                <div className="grid gap-3 sm:grid-cols-4">
+                  <div>
+                    <label className="mb-1 block text-[11px] text-slate-600 dark:text-slate-300">
+                      超时 timeout（ms）
+                    </label>
+                    <input
+                      type="number"
+                      min={0}
+                      step={500}
+                      value={editingProfile.collection.test_timeout ?? 3000}
+                      onChange={(e) =>
+                        setEditingProfile({
+                          ...editingProfile,
+                          collection: {
+                            ...editingProfile.collection!,
+                            test_timeout: Math.max(0, Number(e.target.value) || 0),
+                          },
+                        })
+                      }
+                      className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-950"
+                    />
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-[11px] text-slate-600 dark:text-slate-300">
+                      最大失败次数
+                    </label>
+                    <input
+                      type="number"
+                      min={0}
+                      max={10}
+                      value={editingProfile.collection.test_max_failed_times ?? 2}
+                      onChange={(e) =>
+                        setEditingProfile({
+                          ...editingProfile,
+                          collection: {
+                            ...editingProfile.collection!,
+                            test_max_failed_times: Math.max(
+                              0,
+                              Number(e.target.value) || 0
+                            ),
+                          },
+                        })
+                      }
+                      className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-950"
+                    />
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-[11px] text-slate-600 dark:text-slate-300">
+                      期望状态码
+                    </label>
+                    <input
+                      value={editingProfile.collection.test_expected_status ?? "204"}
+                      onChange={(e) =>
+                        setEditingProfile({
+                          ...editingProfile,
+                          collection: {
+                            ...editingProfile.collection!,
+                            test_expected_status: e.target.value,
+                          },
+                        })
+                      }
+                      placeholder="204"
+                      className="mono w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-950"
+                    />
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-[11px] text-slate-600 dark:text-slate-300">
+                      空闲停止(秒/sing-box)
+                    </label>
+                    <input
+                      type="number"
+                      min={0}
+                      step={60}
+                      value={editingProfile.collection.test_idle_timeout ?? 0}
+                      onChange={(e) =>
+                        setEditingProfile({
+                          ...editingProfile,
+                          collection: {
+                            ...editingProfile.collection!,
+                            test_idle_timeout: Math.max(
+                              0,
+                              Number(e.target.value) || 0
+                            ),
+                          },
+                        })
+                      }
+                      className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-950"
+                    />
+                  </div>
+                </div>
+                <div className="flex flex-wrap gap-4 pt-0.5 text-[11px]">
+                  <label className="flex items-center gap-1.5">
                     <input
                       type="checkbox"
                       checked={editingProfile.collection.test_lazy ?? true}
@@ -963,7 +1198,26 @@ export const ProfilesPage: React.FC<{
                         })
                       }
                     />
-                    lazy 懒测速
+                    lazy 懒测速（Mihomo）
+                  </label>
+                  <label className="flex items-center gap-1.5">
+                    <input
+                      type="checkbox"
+                      checked={
+                        editingProfile.collection
+                          .test_interrupt_exist_connections ?? false
+                      }
+                      onChange={(e) =>
+                        setEditingProfile({
+                          ...editingProfile,
+                          collection: {
+                            ...editingProfile.collection!,
+                            test_interrupt_exist_connections: e.target.checked,
+                          },
+                        })
+                      }
+                    />
+                    切换时中断存量连接（sing-box）
                   </label>
                 </div>
               </div>

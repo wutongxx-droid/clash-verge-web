@@ -2,7 +2,7 @@ use crate::config::{AppSettings, InstanceConfig, RuleProviderItem};
 use crate::rules_engine::parse_rule_parts;
 use serde_json::{json, Map, Value as JsonValue};
 use serde_yaml::Value as YamlValue;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 const SING_GEOSITE_BASE: &str =
     "https://testingcf.jsdelivr.net/gh/SagerNet/sing-geosite@rule-set";
@@ -471,6 +471,17 @@ pub fn compile_clash_to_singbox_with_providers(
     settings: &AppSettings,
     rule_providers: &[RuleProviderItem],
 ) -> CompileResult {
+    let empty = HashMap::new();
+    compile_clash_to_singbox_with_tunings(doc, inst, settings, rule_providers, &empty)
+}
+
+pub fn compile_clash_to_singbox_with_tunings(
+    doc: &YamlValue,
+    inst: &InstanceConfig,
+    settings: &AppSettings,
+    rule_providers: &[RuleProviderItem],
+    group_tunings: &HashMap<String, crate::config::GroupTuning>,
+) -> CompileResult {
     let mut warnings = Vec::new();
     let mut outbounds: Vec<JsonValue> = vec![json!({ "type": "direct", "tag": "direct" })];
     let mut endpoints: Vec<JsonValue> = Vec::new();
@@ -579,19 +590,28 @@ pub fn compile_clash_to_singbox_with_providers(
                 let interval = gm
                     .get(YamlValue::String("interval".to_string()))
                     .and_then(|v| v.as_u64())
-                    .unwrap_or(300);
+                    .unwrap_or(120);
                 let tol = gm
                     .get(YamlValue::String("tolerance".to_string()))
                     .and_then(|v| v.as_u64())
-                    .unwrap_or(50);
-                outbounds.push(json!({
+                    .unwrap_or(30);
+                let mut ob = json!({
                     "type": "urltest",
                     "tag": name,
                     "outbounds": members,
                     "url": url,
                     "interval": format!("{}s", interval.max(30)),
                     "tolerance": tol,
-                }));
+                });
+                if let Some(t) = group_tunings.get(&name) {
+                    if t.interrupt_exist_connections {
+                        ob["interrupt_exist_connections"] = json!(true);
+                    }
+                    if t.idle_timeout > 0 {
+                        ob["idle_timeout"] = json!(format!("{}s", t.idle_timeout.max(30)));
+                    }
+                }
+                outbounds.push(ob);
             }
             "fallback" | "load-balance" => {
                 warnings.push(format!(
@@ -603,15 +623,28 @@ pub fn compile_clash_to_singbox_with_providers(
                 let interval = gm
                     .get(YamlValue::String("interval".to_string()))
                     .and_then(|v| v.as_u64())
-                    .unwrap_or(300);
-                outbounds.push(json!({
+                    .unwrap_or(120);
+                let tol = gm
+                    .get(YamlValue::String("tolerance".to_string()))
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(30);
+                let mut ob = json!({
                     "type": "urltest",
                     "tag": name,
                     "outbounds": members,
                     "url": url,
                     "interval": format!("{}s", interval.max(30)),
-                    "tolerance": 50,
-                }));
+                    "tolerance": tol,
+                });
+                if let Some(t) = group_tunings.get(&name) {
+                    if t.interrupt_exist_connections {
+                        ob["interrupt_exist_connections"] = json!(true);
+                    }
+                    if t.idle_timeout > 0 {
+                        ob["idle_timeout"] = json!(format!("{}s", t.idle_timeout.max(30)));
+                    }
+                }
+                outbounds.push(ob);
             }
             _ => {}
         }
@@ -1609,5 +1642,67 @@ rules:
         assert!(idx_strict < idx_direct, "strict must precede direct rules");
         assert!(idx_direct < idx_keep, "keep_direct must follow direct rules");
         assert!(idx_keep < idx_other, "keep_direct must precede other proxy rules");
+    }
+
+    #[test]
+    fn applies_group_tunings_to_urltest_and_fallback() {
+        let doc: YamlValue = serde_yaml::from_str(
+            r#"
+proxies:
+  - name: n1
+    type: ss
+    server: 1.2.3.4
+    port: 443
+    cipher: aes-128-gcm
+    password: pass
+proxy-groups:
+  - name: Auto
+    type: url-test
+    proxies: [n1]
+    url: https://cp.cloudflare.com/generate_204
+    interval: 60
+    tolerance: 20
+  - name: FB
+    type: fallback
+    proxies: [n1]
+    interval: 45
+    tolerance: 15
+"#,
+        )
+        .unwrap();
+        let mut tunings = HashMap::new();
+        tunings.insert(
+            "Auto".to_string(),
+            crate::config::GroupTuning {
+                interrupt_exist_connections: true,
+                idle_timeout: 600,
+            },
+        );
+        tunings.insert(
+            "FB".to_string(),
+            crate::config::GroupTuning {
+                interrupt_exist_connections: true,
+                idle_timeout: 0,
+            },
+        );
+        let res = compile_clash_to_singbox_with_tunings(
+            &doc,
+            &base_inst(),
+            &AppSettings::default(),
+            &[],
+            &tunings,
+        );
+        let obs = res.json["outbounds"].as_array().unwrap();
+        let auto = obs.iter().find(|o| o["tag"] == "Auto").unwrap();
+        assert_eq!(auto["interval"], "60s");
+        assert_eq!(auto["tolerance"], 20);
+        assert_eq!(auto["interrupt_exist_connections"], true);
+        assert_eq!(auto["idle_timeout"], "600s");
+
+        let fb = obs.iter().find(|o| o["tag"] == "FB").unwrap();
+        assert_eq!(fb["interval"], "45s");
+        assert_eq!(fb["tolerance"], 15);
+        assert_eq!(fb["interrupt_exist_connections"], true);
+        assert!(fb.get("idle_timeout").is_none());
     }
 }

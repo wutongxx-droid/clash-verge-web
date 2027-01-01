@@ -214,6 +214,11 @@ export interface CollectionConfig {
   test_interval: number;
   test_tolerance: number;
   test_lazy: boolean;
+  test_timeout?: number;
+  test_max_failed_times?: number;
+  test_expected_status?: string;
+  test_interrupt_exist_connections?: boolean;
+  test_idle_timeout?: number;
   default_match_group: string;
 }
 
@@ -229,6 +234,11 @@ export interface CustomGroupConfig {
   interval: number;
   tolerance: number;
   lazy: boolean;
+  timeout?: number;
+  max_failed_times?: number;
+  expected_status?: string;
+  interrupt_exist_connections?: boolean;
+  idle_timeout?: number;
   inject_into_select: boolean;
 }
 

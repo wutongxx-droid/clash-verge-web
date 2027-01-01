@@ -88,9 +88,14 @@ export const CustomGroupsTab: React.FC<Props> = ({
       exclude: DEFAULT_EXCLUDE,
       is_regex: false,
       url: "https://www.gstatic.com/generate_204",
-      interval: 300,
-      tolerance: 50,
+      interval: 120,
+      tolerance: 30,
       lazy: true,
+      timeout: 3000,
+      max_failed_times: 2,
+      expected_status: "204",
+      interrupt_exist_connections: false,
+      idle_timeout: 0,
       inject_into_select: true,
     });
     setPreview(null);
@@ -235,7 +240,14 @@ export const CustomGroupsTab: React.FC<Props> = ({
                           {g.group_type === "url-test" && (
                             <span>容差 {g.tolerance}ms</span>
                           )}
+                          {(g.timeout ?? 0) > 0 && <span>超时 {g.timeout}ms</span>}
+                          {(g.max_failed_times ?? 0) > 0 && (
+                            <span>失败阈值 {g.max_failed_times}次</span>
+                          )}
                           <span>{g.lazy ? "懒测速" : "主动测速"}</span>
+                          {g.interrupt_exist_connections && (
+                            <span className="text-amber-500">切节点断流(sing-box)</span>
+                          )}
                         </>
                       )}
                       {g.inject_into_select && <span>已挂入 手动选择</span>}
@@ -416,13 +428,35 @@ export const CustomGroupsTab: React.FC<Props> = ({
                     setEditing({
                       ...editing,
                       interval: 60,
-                      tolerance: 30,
+                      tolerance: 20,
                       lazy: false,
+                      timeout: 3000,
+                      max_failed_times: 2,
+                      expected_status: "204",
+                      interrupt_exist_connections: true,
+                    })
+                  }
+                  className="rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-1 text-[11px] font-medium text-rose-700 hover:bg-rose-100 dark:border-rose-800/70 dark:bg-rose-950/50 dark:text-rose-300"
+                >
+                  敏感故障切换（60s / 20ms / 3s / 失败2次 / 主动）
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setEditing({
+                      ...editing,
+                      interval: 120,
+                      tolerance: 30,
+                      lazy: true,
+                      timeout: 3000,
+                      max_failed_times: 2,
+                      expected_status: "204",
+                      interrupt_exist_connections: false,
                     })
                   }
                   className="rounded-lg border border-indigo-200 bg-indigo-50 px-2.5 py-1 text-[11px] font-medium text-indigo-700 hover:bg-indigo-100 dark:border-indigo-800/70 dark:bg-indigo-950/50 dark:text-indigo-300"
                 >
-                  低延迟切换（60s / 30ms / 主动）
+                  均衡（120s / 30ms / 懒测速）
                 </button>
                 <button
                   type="button"
@@ -432,6 +466,10 @@ export const CustomGroupsTab: React.FC<Props> = ({
                       interval: 300,
                       tolerance: 80,
                       lazy: true,
+                      timeout: 5000,
+                      max_failed_times: 5,
+                      expected_status: "204",
+                      interrupt_exist_connections: false,
                     })
                   }
                   className="rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 py-1 text-[11px] font-medium text-emerald-700 hover:bg-emerald-100 dark:border-emerald-800/70 dark:bg-emerald-950/50 dark:text-emerald-300"
@@ -441,9 +479,37 @@ export const CustomGroupsTab: React.FC<Props> = ({
               </div>
               <div className="grid gap-3 sm:grid-cols-3">
                 <div className="sm:col-span-3">
-                  <label className="mb-1 block text-xs text-slate-500">
-                    测速 URL
-                  </label>
+                  <div className="mb-1 flex flex-wrap items-center justify-between gap-2">
+                    <label className="block text-xs text-slate-500">
+                      测速 URL
+                    </label>
+                    <div className="flex items-center gap-1.5 text-[10px]">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setEditing({
+                            ...editing,
+                            url: "https://cp.cloudflare.com/generate_204",
+                          })
+                        }
+                        className="rounded border border-slate-200 px-1.5 py-0.5 text-slate-500 hover:border-indigo-400 hover:text-indigo-600 dark:border-slate-700"
+                      >
+                        Cloudflare 204
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setEditing({
+                            ...editing,
+                            url: "https://www.gstatic.com/generate_204",
+                          })
+                        }
+                        className="rounded border border-slate-200 px-1.5 py-0.5 text-slate-500 hover:border-indigo-400 hover:text-indigo-600 dark:border-slate-700"
+                      >
+                        Google gstatic
+                      </button>
+                    </div>
+                  </div>
                   <input
                     value={editing.url || "https://www.gstatic.com/generate_204"}
                     onChange={(e) =>
@@ -459,7 +525,7 @@ export const CustomGroupsTab: React.FC<Props> = ({
                   <input
                     type="number"
                     min={30}
-                    value={editing.interval ?? 300}
+                    value={editing.interval ?? 120}
                     onChange={(e) =>
                       setEditing({
                         ...editing,
@@ -486,7 +552,7 @@ export const CustomGroupsTab: React.FC<Props> = ({
                   <input
                     type="number"
                     min={0}
-                    value={editing.tolerance ?? 50}
+                    value={editing.tolerance ?? 30}
                     onChange={(e) =>
                       setEditing({
                         ...editing,
@@ -496,8 +562,76 @@ export const CustomGroupsTab: React.FC<Props> = ({
                     className="w-full rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-sm dark:border-slate-700 dark:bg-slate-950"
                   />
                 </div>
-                <div className="flex items-end pb-2">
-                  <label className="flex items-center gap-2 text-xs">
+                <div>
+                  <label className="mb-1 block text-xs text-slate-500">
+                    探测超时 timeout（ms，0 默认）
+                  </label>
+                  <input
+                    type="number"
+                    min={0}
+                    step={500}
+                    value={editing.timeout ?? 3000}
+                    onChange={(e) =>
+                      setEditing({
+                        ...editing,
+                        timeout: Math.max(0, Number(e.target.value) || 0),
+                      })
+                    }
+                    className="w-full rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-sm dark:border-slate-700 dark:bg-slate-950"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-xs text-slate-500">
+                    最大失败次数 max-failed-times
+                  </label>
+                  <input
+                    type="number"
+                    min={0}
+                    max={10}
+                    value={editing.max_failed_times ?? 2}
+                    onChange={(e) =>
+                      setEditing({
+                        ...editing,
+                        max_failed_times: Math.max(0, Number(e.target.value) || 0),
+                      })
+                    }
+                    className="w-full rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-sm dark:border-slate-700 dark:bg-slate-950"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-xs text-slate-500">
+                    期望状态码 expected-status
+                  </label>
+                  <input
+                    value={editing.expected_status ?? "204"}
+                    onChange={(e) =>
+                      setEditing({ ...editing, expected_status: e.target.value })
+                    }
+                    placeholder="204 或 200/204"
+                    className="mono w-full rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-950"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-xs text-slate-500">
+                    空闲停止 idle_timeout（秒，sing-box）
+                  </label>
+                  <input
+                    type="number"
+                    min={0}
+                    step={60}
+                    value={editing.idle_timeout ?? 0}
+                    onChange={(e) =>
+                      setEditing({
+                        ...editing,
+                        idle_timeout: Math.max(0, Number(e.target.value) || 0),
+                      })
+                    }
+                    placeholder="0 = 内核默认"
+                    className="w-full rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-sm dark:border-slate-700 dark:bg-slate-950"
+                  />
+                </div>
+                <div className="sm:col-span-3 flex flex-wrap gap-5 pt-1 text-xs">
+                  <label className="flex items-center gap-2">
                     <input
                       type="checkbox"
                       checked={editing.lazy ?? true}
@@ -505,7 +639,20 @@ export const CustomGroupsTab: React.FC<Props> = ({
                         setEditing({ ...editing, lazy: e.target.checked })
                       }
                     />
-                    lazy 懒测速（仅使用时测速）
+                    lazy 懒测速（仅使用时测速，Mihomo）
+                  </label>
+                  <label className="flex items-center gap-2">
+                    <input
+                      type="checkbox"
+                      checked={editing.interrupt_exist_connections ?? false}
+                      onChange={(e) =>
+                        setEditing({
+                          ...editing,
+                          interrupt_exist_connections: e.target.checked,
+                        })
+                      }
+                    />
+                    切换时中断存量连接（sing-box）
                   </label>
                 </div>
               </div>

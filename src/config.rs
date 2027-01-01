@@ -227,6 +227,12 @@ impl Default for ProfileType {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct GroupTuning {
+    pub interrupt_exist_connections: bool,
+    pub idle_timeout: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CollectionConfig {
@@ -239,6 +245,11 @@ pub struct CollectionConfig {
     pub test_interval: u64,
     pub test_tolerance: u64,
     pub test_lazy: bool,
+    pub test_timeout: u64,
+    pub test_max_failed_times: u32,
+    pub test_expected_status: String,
+    pub test_interrupt_exist_connections: bool,
+    pub test_idle_timeout: u64,
     pub default_match_group: String,
 }
 
@@ -251,9 +262,14 @@ impl Default for CollectionConfig {
             filter_regex: String::new(),
             exclude_regex: "(?i)(剩余流量|套餐到期|官网|失联|防丢|过期|到期|流量|重置|地址|群组|通知|客服)".to_string(),
             test_url: "https://www.gstatic.com/generate_204".to_string(),
-            test_interval: 300,
-            test_tolerance: 50,
+            test_interval: 120,
+            test_tolerance: 30,
             test_lazy: true,
+            test_timeout: 3000,
+            test_max_failed_times: 2,
+            test_expected_status: "204".to_string(),
+            test_interrupt_exist_connections: false,
+            test_idle_timeout: 0,
             default_match_group: "手动选择".to_string(),
         }
     }
@@ -376,6 +392,11 @@ pub struct CustomGroupConfig {
     pub interval: u64,
     pub tolerance: u64,
     pub lazy: bool,
+    pub timeout: u64,
+    pub max_failed_times: u32,
+    pub expected_status: String,
+    pub interrupt_exist_connections: bool,
+    pub idle_timeout: u64,
     pub inject_into_select: bool,
 }
 
@@ -390,9 +411,14 @@ impl Default for CustomGroupConfig {
             exclude: String::new(),
             is_regex: false,
             url: "https://www.gstatic.com/generate_204".to_string(),
-            interval: 300,
-            tolerance: 50,
+            interval: 120,
+            tolerance: 30,
             lazy: true,
+            timeout: 3000,
+            max_failed_times: 2,
+            expected_status: "204".to_string(),
+            interrupt_exist_connections: false,
+            idle_timeout: 0,
             inject_into_select: true,
         }
     }

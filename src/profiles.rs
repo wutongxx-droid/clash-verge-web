@@ -10,7 +10,7 @@ use crate::rules_engine::{
     extract_proxy_groups, inject_custom_groups, inject_rule_providers, insert_append_smart,
     is_match_rule, normalize_rule, parse_rule_parts, AnnotatedRule,
 };
-use crate::singbox_compiler::compile_clash_to_singbox_with_providers;
+use crate::singbox_compiler::compile_clash_to_singbox_with_tunings;
 use crate::state::AppState;
 use anyhow::{anyhow, Context, Result};
 use regex::Regex;
@@ -316,9 +316,9 @@ pub fn build_collection_yaml(
         cfg.test_url.clone()
     };
     let interval = if cfg.test_interval == 0 {
-        300
+        120
     } else {
-        cfg.test_interval
+        cfg.test_interval.max(30)
     };
     let node_list_or_direct = if names.is_empty() {
         vec![YamlValue::String("DIRECT".to_string())]
@@ -357,6 +357,25 @@ pub fn build_collection_yaml(
                 g.insert(
                     YamlValue::String("tolerance".to_string()),
                     YamlValue::Number(cfg.test_tolerance.into()),
+                );
+            }
+            if cfg.test_timeout > 0 {
+                g.insert(
+                    YamlValue::String("timeout".to_string()),
+                    YamlValue::Number(cfg.test_timeout.into()),
+                );
+            }
+            if cfg.test_max_failed_times > 0 {
+                g.insert(
+                    YamlValue::String("max-failed-times".to_string()),
+                    YamlValue::Number(cfg.test_max_failed_times.into()),
+                );
+            }
+            let exp = cfg.test_expected_status.trim();
+            if !exp.is_empty() {
+                g.insert(
+                    YamlValue::String("expected-status".to_string()),
+                    YamlValue::String(exp.to_string()),
                 );
             }
         }
@@ -1083,12 +1102,41 @@ pub async fn compose_instance_config(
             Ok((yaml.into_bytes(), node_count, Vec::new()))
         }
         EngineType::SingBox => {
-            let rule_providers = state.store.read().await.rule_providers.clone();
-            let mut compiled = compile_clash_to_singbox_with_providers(
+            let (rule_providers, group_tunings) = {
+                let store = state.store.read().await;
+                let mut tunings = std::collections::HashMap::new();
+                if let Some(pid) = inst.active_profile_id.as_deref() {
+                    if let Some(p) = store.profiles.iter().find(|p| p.id == pid) {
+                        if let Some(cc) = &p.collection {
+                            let col_t = crate::config::GroupTuning {
+                                interrupt_exist_connections: cc.test_interrupt_exist_connections,
+                                idle_timeout: cc.test_idle_timeout,
+                            };
+                            for gname in ["自动选择", "负载均衡", "故障转移"] {
+                                tunings.insert(gname.to_string(), col_t.clone());
+                            }
+                        }
+                    }
+                }
+                for cg in &store.custom_groups {
+                    if cg.enabled && !cg.name.trim().is_empty() {
+                        tunings.insert(
+                            cg.name.clone(),
+                            crate::config::GroupTuning {
+                                interrupt_exist_connections: cg.interrupt_exist_connections,
+                                idle_timeout: cg.idle_timeout,
+                            },
+                        );
+                    }
+                }
+                (store.rule_providers.clone(), tunings)
+            };
+            let mut compiled = compile_clash_to_singbox_with_tunings(
                 &doc,
                 &inst,
                 &settings,
                 &rule_providers,
+                &group_tunings,
             );
             let cache_dir = state.paths.root.join("singbox-rulesets");
             let local_proxy = crate::config::build_local_reqwest_proxy(&settings);
