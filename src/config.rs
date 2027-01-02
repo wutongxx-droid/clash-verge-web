@@ -136,6 +136,7 @@ pub struct AppSettings {
     pub auto_backup_interval_hours: u64,
     pub auto_backup_keep: usize,
     pub mcp_enabled: bool,
+    pub groups_takeover: bool,
 }
 
 impl Default for AppSettings {
@@ -178,6 +179,7 @@ impl Default for AppSettings {
             auto_backup_interval_hours: 24,
             auto_backup_keep: 7,
             mcp_enabled: false,
+            groups_takeover: false,
         }
     }
 }
@@ -398,6 +400,20 @@ pub struct CustomGroupConfig {
     pub interrupt_exist_connections: bool,
     pub idle_timeout: u64,
     pub inject_into_select: bool,
+    // v0.6.0 extended composition & scoping fields
+    pub include_all: bool,
+    pub source_ids: Vec<String>,
+    pub protocols: Vec<String>,
+    pub include_groups: Vec<String>,
+    pub manual_nodes: Vec<String>,
+    pub member_order: Vec<String>,
+    pub strategy: String, // "" | round-robin | consistent-hashing | sticky-sessions
+    pub hidden: bool,
+    pub inject_targets: Vec<String>,
+    pub is_default_match: bool,
+    pub scope_instance_ids: Vec<String>,
+    pub scope_profile_ids: Vec<String>,
+    pub sort_order: i32,
 }
 
 impl Default for CustomGroupConfig {
@@ -420,6 +436,19 @@ impl Default for CustomGroupConfig {
             interrupt_exist_connections: false,
             idle_timeout: 0,
             inject_into_select: true,
+            include_all: false,
+            source_ids: Vec::new(),
+            protocols: Vec::new(),
+            include_groups: Vec::new(),
+            manual_nodes: Vec::new(),
+            member_order: Vec::new(),
+            strategy: String::new(),
+            hidden: false,
+            inject_targets: Vec::new(),
+            is_default_match: false,
+            scope_instance_ids: Vec::new(),
+            scope_profile_ids: Vec::new(),
+            sort_order: 0,
         }
     }
 }

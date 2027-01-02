@@ -3,6 +3,7 @@ import type {
   BackupEntry,
   CoreStatus,
   CustomGroupConfig,
+  GroupCandidatesResponse,
   CustomGroupItem,
   CustomGroupPreset,
   CustomGroupPreview,
@@ -345,6 +346,22 @@ export const api = {
 
   // Custom / Region Proxy Groups
   listCustomGroups: () => req<CustomGroupItem[]>("/api/custom-groups"),
+  getGroupCandidates: () => req<GroupCandidatesResponse>("/api/custom-groups/candidates"),
+  reorderCustomGroups: (ids: string[]) =>
+    req<{ ok: boolean }>("/api/custom-groups/reorder", {
+      method: "POST",
+      body: JSON.stringify({ ids }),
+    }),
+  toggleGroupsTakeover: (enable: boolean) =>
+    req<{ ok: boolean; groups_takeover: boolean }>("/api/custom-groups/takeover", {
+      method: "POST",
+      body: JSON.stringify({ enable }),
+    }),
+  batchApplyGroupPreset: (preset: "sensitive" | "balanced" | "stable") =>
+    req<{ ok: boolean; updated: number }>("/api/custom-groups/batch-preset", {
+      method: "POST",
+      body: JSON.stringify({ preset }),
+    }),
   listCustomGroupPresets: () =>
     req<CustomGroupPreset[]>("/api/custom-groups/presets"),
   addCustomGroupPreset: (name: string) =>

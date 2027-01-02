@@ -3,6 +3,7 @@ import type { PageId } from "./types";
 export const VALID_PAGES: readonly PageId[] = [
   "overview",
   "proxies",
+  "groups",
   "profiles",
   "instances",
   "connections",
