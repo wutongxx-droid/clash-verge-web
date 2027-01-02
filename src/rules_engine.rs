@@ -2,7 +2,7 @@ use crate::config::{CustomGroupConfig, RuleProviderItem};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_yaml::{Mapping, Value as YamlValue};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::net::IpAddr;
 use std::path::Path;
@@ -574,23 +574,10 @@ pub fn simulate_rules(
 
 pub fn builtin_custom_group_presets() -> Vec<CustomGroupConfig> {
     let mk = |name: &str, pattern: &str| CustomGroupConfig {
-        id: Uuid::new_v4().to_string(),
         name: name.to_string(),
-        enabled: true,
-        group_type: "url-test".to_string(),
         pattern: pattern.to_string(),
         exclude: "(?i)(剩余流量|套餐到期|官网|失联|防丢|过期|到期|流量|重置|地址|群组|通知|客服)".to_string(),
-        is_regex: false,
-        url: "https://www.gstatic.com/generate_204".to_string(),
-        interval: 120,
-        tolerance: 30,
-        lazy: true,
-        timeout: 3000,
-        max_failed_times: 2,
-        expected_status: "204".to_string(),
-        interrupt_exist_connections: false,
-        idle_timeout: 0,
-        inject_into_select: true,
+        ..CustomGroupConfig::default()
     };
     vec![
         mk("🇭🇰 香港自动", "香港, HK, Hong Kong, HongKong, 🇭🇰"),
@@ -600,6 +587,22 @@ pub fn builtin_custom_group_presets() -> Vec<CustomGroupConfig> {
         mk("🇺🇸 美国自动", "美国, US, USA, United States, 🇺🇸"),
         mk("🇰🇷 韩国自动", "韩国, KR, Korea, 首尔, 🇰🇷"),
     ]
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NodeCandidate {
+    pub name: String,
+    pub protocol: String,
+    pub source_id: String,
+    pub source_name: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ResolvedGroupMembers {
+    pub ordered: Vec<String>,
+    pub included_groups: Vec<String>,
+    pub manual_nodes: Vec<String>,
+    pub dynamic_nodes: Vec<String>,
 }
 
 fn build_pattern_matcher(pattern: &str, is_regex: bool) -> Result<Option<Regex>, String> {
@@ -634,94 +637,359 @@ fn build_pattern_matcher(pattern: &str, is_regex: bool) -> Result<Option<Regex>,
 }
 
 pub fn extract_proxy_names(doc: &YamlValue) -> Vec<String> {
-    let mut names = Vec::new();
+    extract_proxy_candidates(doc)
+        .into_iter()
+        .map(|c| c.name)
+        .collect()
+}
+
+pub fn extract_proxy_candidates(doc: &YamlValue) -> Vec<NodeCandidate> {
+    let mut out = Vec::new();
     if let Some(seq) = doc
         .as_mapping()
         .and_then(|m| m.get(YamlValue::String("proxies".to_string())))
         .and_then(|v| v.as_sequence())
     {
         for item in seq {
-            if let Some(name) = item
-                .as_mapping()
-                .and_then(|m| m.get(YamlValue::String("name".to_string())))
-                .and_then(|v| v.as_str())
-            {
-                names.push(name.to_string());
+            if let Some(m) = item.as_mapping() {
+                if let Some(name) = m
+                    .get(YamlValue::String("name".to_string()))
+                    .and_then(|v| v.as_str())
+                {
+                    let proto = m
+                        .get(YamlValue::String("type".to_string()))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    out.push(NodeCandidate {
+                        name: name.to_string(),
+                        protocol: proto,
+                        source_id: String::new(),
+                        source_name: String::new(),
+                    });
+                }
             }
         }
     }
-    names
+    out
 }
 
 pub fn match_nodes_for_group(
     group: &CustomGroupConfig,
     all_nodes: &[String],
 ) -> Result<Vec<String>, String> {
+    let candidates: Vec<NodeCandidate> = all_nodes
+        .iter()
+        .map(|n| NodeCandidate {
+            name: n.clone(),
+            protocol: String::new(),
+            source_id: String::new(),
+            source_name: String::new(),
+        })
+        .collect();
+    let res = resolve_group_members(group, &candidates, &HashSet::new())?;
+    Ok(res.dynamic_nodes)
+}
+
+pub fn resolve_group_members(
+    group: &CustomGroupConfig,
+    candidates: &[NodeCandidate],
+    available_groups: &HashSet<String>,
+) -> Result<ResolvedGroupMembers, String> {
     let include_re = build_pattern_matcher(&group.pattern, group.is_regex)?;
-    // Exclude supports either plain keywords or regex (if starts with "(?")
     let exclude_is_regex = group.is_regex || group.exclude.trim().starts_with("(?");
     let exclude_re = build_pattern_matcher(&group.exclude, exclude_is_regex)?;
 
-    let matched = all_nodes
-        .iter()
-        .filter(|name| {
-            let inc_ok = match &include_re {
-                Some(re) => re.is_match(name),
-                None => true,
-            };
-            if !inc_ok {
-                return false;
+    let builtins: HashSet<&str> = ["DIRECT", "REJECT", "REJECT-DROP", "PASS"].into_iter().collect();
+    let mut included_groups = Vec::new();
+    for gname in &group.include_groups {
+        let g = gname.trim();
+        if g.is_empty() || g == group.name.trim() {
+            continue;
+        }
+        if builtins.contains(g)
+            || available_groups.is_empty()
+            || available_groups.contains(g)
+        {
+            if !included_groups.iter().any(|x: &String| x == g) {
+                included_groups.push(g.to_string());
             }
-            if let Some(re) = &exclude_re {
-                if re.is_match(name) {
-                    return false;
+        }
+    }
+
+    let node_name_set: HashSet<&str> = candidates.iter().map(|c| c.name.as_str()).collect();
+    let mut manual_nodes = Vec::new();
+    for n in &group.manual_nodes {
+        let nm = n.trim();
+        if nm.is_empty() {
+            continue;
+        }
+        if (candidates.is_empty() || node_name_set.contains(nm))
+            && !manual_nodes.iter().any(|x: &String| x == nm)
+        {
+            manual_nodes.push(nm.to_string());
+        }
+    }
+
+    let has_explicit_members = !group.include_groups.is_empty() || !group.manual_nodes.is_empty();
+    let has_filter_criteria = group.include_all
+        || include_re.is_some()
+        || !group.source_ids.is_empty()
+        || !group.protocols.is_empty();
+
+    let source_filter: HashSet<&str> = group
+        .source_ids
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let proto_filter: HashSet<String> = group
+        .protocols
+        .iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    let mut dynamic_nodes = Vec::new();
+    if has_filter_criteria || !has_explicit_members {
+        for cand in candidates {
+            if !source_filter.is_empty() && !source_filter.contains(cand.source_id.as_str()) {
+                continue;
+            }
+            if !proto_filter.is_empty()
+                && !proto_filter.contains(&cand.protocol.to_ascii_lowercase())
+            {
+                continue;
+            }
+            if let Some(re) = &include_re {
+                if !re.is_match(&cand.name) {
+                    continue;
                 }
             }
-            true
-        })
-        .cloned()
-        .collect();
-    Ok(matched)
+            if let Some(re) = &exclude_re {
+                if re.is_match(&cand.name) {
+                    continue;
+                }
+            }
+            if !dynamic_nodes.iter().any(|x: &String| x == &cand.name) {
+                dynamic_nodes.push(cand.name.clone());
+            }
+        }
+    }
+
+    // Build deduplicated pool preserving priority: member_order -> included_groups -> manual_nodes -> dynamic_nodes
+    let mut pool: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for item in included_groups
+        .iter()
+        .chain(manual_nodes.iter())
+        .chain(dynamic_nodes.iter())
+    {
+        if seen.insert(item.clone()) {
+            pool.push(item.clone());
+        }
+    }
+
+    let pool_set: HashSet<String> = pool.iter().cloned().collect();
+    let mut ordered: Vec<String> = Vec::new();
+    let mut placed: HashSet<String> = HashSet::new();
+    for pref in &group.member_order {
+        if pool_set.contains(pref) && placed.insert(pref.clone()) {
+            ordered.push(pref.clone());
+        }
+    }
+    for item in pool {
+        if placed.insert(item.clone()) {
+            ordered.push(item);
+        }
+    }
+
+    Ok(ResolvedGroupMembers {
+        ordered,
+        included_groups,
+        manual_nodes,
+        dynamic_nodes,
+    })
 }
 
-pub fn inject_custom_groups(doc: &mut YamlValue, custom_groups: &[CustomGroupConfig]) {
+/// Detects circular references among enabled groups (returns human-readable cycle path).
+pub fn detect_group_cycle(groups: &[CustomGroupConfig]) -> Option<String> {
+    let mut adj: HashMap<&str, Vec<&str>> = HashMap::new();
+    for g in groups {
+        if !g.enabled || g.name.trim().is_empty() {
+            continue;
+        }
+        adj.insert(
+            g.name.trim(),
+            g.include_groups
+                .iter()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .collect(),
+        );
+    }
+
+    // Also include inject_targets edges (target -> child) since target embeds child
+    for g in groups {
+        if !g.enabled || g.name.trim().is_empty() {
+            continue;
+        }
+        for t in &g.inject_targets {
+            let tt = t.trim();
+            if tt.is_empty() || tt == g.name.trim() {
+                continue;
+            }
+            if let Some(list) = adj.get_mut(tt) {
+                if !list.contains(&g.name.trim()) {
+                    list.push(g.name.trim());
+                }
+            }
+        }
+    }
+
+    let mut state: HashMap<&str, u8> = HashMap::new(); // 0=unvisited, 1=visiting, 2=done
+    let mut stack: Vec<&str> = Vec::new();
+
+    fn dfs<'a>(
+        node: &'a str,
+        adj: &HashMap<&'a str, Vec<&'a str>>,
+        state: &mut HashMap<&'a str, u8>,
+        stack: &mut Vec<&'a str>,
+    ) -> Option<String> {
+        state.insert(node, 1);
+        stack.push(node);
+        if let Some(neighbors) = adj.get(node) {
+            for &nxt in neighbors {
+                if !adj.contains_key(nxt) {
+                    continue;
+                }
+                match state.get(nxt).copied().unwrap_or(0) {
+                    1 => {
+                        let start = stack.iter().position(|&x| x == nxt).unwrap_or(0);
+                        let mut cycle: Vec<&str> = stack[start..].to_vec();
+                        cycle.push(nxt);
+                        return Some(format!("检测到策略组循环引用: {}", cycle.join(" → ")));
+                    }
+                    0 => {
+                        if let Some(msg) = dfs(nxt, adj, state, stack) {
+                            return Some(msg);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        stack.pop();
+        state.insert(node, 2);
+        None
+    }
+
+    for g in groups {
+        if !g.enabled || g.name.trim().is_empty() {
+            continue;
+        }
+        let n = g.name.trim();
+        if state.get(n).copied().unwrap_or(0) == 0 {
+            if let Some(msg) = dfs(n, &adj, &mut state, &mut stack) {
+                return Some(msg);
+            }
+        }
+    }
+    None
+}
+
+fn group_in_scope(g: &CustomGroupConfig, instance_id: Option<&str>, profile_id: Option<&str>) -> bool {
+    if !g.scope_instance_ids.is_empty() {
+        let Some(iid) = instance_id else {
+            return true;
+        };
+        if !g.scope_instance_ids.iter().any(|x| x == iid) {
+            return false;
+        }
+    }
+    if !g.scope_profile_ids.is_empty() {
+        let Some(pid) = profile_id else {
+            return true;
+        };
+        if !g.scope_profile_ids.iter().any(|x| x == pid) {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn inject_custom_groups_scoped(
+    doc: &mut YamlValue,
+    custom_groups: &[CustomGroupConfig],
+    candidates: &[NodeCandidate],
+    instance_id: Option<&str>,
+    profile_id: Option<&str>,
+    groups_takeover: bool,
+) {
     if custom_groups.is_empty() {
         return;
     }
-    let all_nodes = extract_proxy_names(doc);
-    if all_nodes.is_empty() {
+    let has_nodes = !candidates.is_empty() || !extract_proxy_names(doc).is_empty();
+    if !has_nodes {
         return;
     }
     if !doc.is_mapping() {
         *doc = YamlValue::Mapping(Mapping::new());
     }
     let map = doc.as_mapping_mut().unwrap();
-    let mut groups_seq = map
-        .get(YamlValue::String("proxy-groups".to_string()))
-        .and_then(|v| v.as_sequence().cloned())
-        .unwrap_or_default();
+    let mut groups_seq = if groups_takeover {
+        Vec::new()
+    } else {
+        map.get(YamlValue::String("proxy-groups".to_string()))
+            .and_then(|v| v.as_sequence().cloned())
+            .unwrap_or_default()
+    };
 
-    let mut injected_for_select: Vec<String> = Vec::new();
-    let mut created_groups: Vec<YamlValue> = Vec::new();
+    let mut active_groups: Vec<&CustomGroupConfig> = custom_groups
+        .iter()
+        .filter(|g| g.enabled && !g.name.trim().is_empty() && group_in_scope(g, instance_id, profile_id))
+        .collect();
+    active_groups.sort_by_key(|g| g.sort_order);
+    if active_groups.is_empty() {
+        return;
+    }
 
-    for cg in custom_groups {
-        if !cg.enabled || cg.name.trim().is_empty() {
-            continue;
+    let mut available_groups: HashSet<String> = HashSet::new();
+    for g in &groups_seq {
+        if let Some(n) = g
+            .as_mapping()
+            .and_then(|m| m.get(YamlValue::String("name".to_string())))
+            .and_then(|v| v.as_str())
+        {
+            available_groups.insert(n.to_string());
         }
-        let Ok(matched) = match_nodes_for_group(cg, &all_nodes) else {
+    }
+    for cg in &active_groups {
+        available_groups.insert(cg.name.trim().to_string());
+    }
+
+    // Track created groups + their inject targets + match override
+    let mut inject_pairs: Vec<(String, Vec<String>)> = Vec::new();
+    let mut created_groups: Vec<YamlValue> = Vec::new();
+    let mut created_names: HashSet<String> = HashSet::new();
+    let mut default_match_override: Option<String> = None;
+
+    for cg in &active_groups {
+        let Ok(resolved) = resolve_group_members(cg, candidates, &available_groups) else {
             continue;
         };
-        // Skip empty groups so mihomo -t stays clean and 手动选择 isn't polluted
-        if matched.is_empty() {
+        if resolved.ordered.is_empty() {
             continue;
         }
-        // Avoid duplicating an existing group with the exact same name
-        groups_seq.retain(|g| {
-            g.as_mapping()
-                .and_then(|m| m.get(YamlValue::String("name".to_string())))
-                .and_then(|v| v.as_str())
-                != Some(cg.name.as_str())
-        });
+        let gname = cg.name.trim().to_string();
+        if !groups_takeover {
+            groups_seq.retain(|g| {
+                g.as_mapping()
+                    .and_then(|m| m.get(YamlValue::String("name".to_string())))
+                    .and_then(|v| v.as_str())
+                    != Some(gname.as_str())
+            });
+        }
 
         let gtype = match cg.group_type.as_str() {
             "url-test" | "fallback" | "load-balance" | "select" => cg.group_type.as_str(),
@@ -730,7 +998,7 @@ pub fn inject_custom_groups(doc: &mut YamlValue, custom_groups: &[CustomGroupCon
         let mut g = Mapping::new();
         g.insert(
             YamlValue::String("name".to_string()),
-            YamlValue::String(cg.name.clone()),
+            YamlValue::String(gname.clone()),
         );
         g.insert(
             YamlValue::String("type".to_string()),
@@ -738,8 +1006,17 @@ pub fn inject_custom_groups(doc: &mut YamlValue, custom_groups: &[CustomGroupCon
         );
         g.insert(
             YamlValue::String("proxies".to_string()),
-            YamlValue::Sequence(matched.into_iter().map(YamlValue::String).collect()),
+            YamlValue::Sequence(resolved.ordered.into_iter().map(YamlValue::String).collect()),
         );
+        if cg.hidden {
+            g.insert(YamlValue::String("hidden".to_string()), YamlValue::Bool(true));
+        }
+        if gtype == "load-balance" && !cg.strategy.trim().is_empty() {
+            g.insert(
+                YamlValue::String("strategy".to_string()),
+                YamlValue::String(cg.strategy.trim().to_string()),
+            );
+        }
         if gtype != "select" {
             let url = if cg.url.trim().is_empty() {
                 "https://www.gstatic.com/generate_204"
@@ -785,8 +1062,25 @@ pub fn inject_custom_groups(doc: &mut YamlValue, custom_groups: &[CustomGroupCon
             }
         }
         created_groups.push(YamlValue::Mapping(g));
-        if cg.inject_into_select {
-            injected_for_select.push(cg.name.clone());
+        created_names.insert(gname.clone());
+
+        if cg.is_default_match {
+            default_match_override = Some(gname.clone());
+        }
+
+        let targets: Vec<String> = if !cg.inject_targets.is_empty() {
+            cg.inject_targets
+                .iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty() && s != &gname)
+                .collect()
+        } else if cg.inject_into_select && !groups_takeover {
+            vec!["手动选择".to_string()]
+        } else {
+            Vec::new()
+        };
+        if !targets.is_empty() {
+            inject_pairs.push((gname, targets));
         }
     }
 
@@ -794,9 +1088,36 @@ pub fn inject_custom_groups(doc: &mut YamlValue, custom_groups: &[CustomGroupCon
         return;
     }
 
-    // Inject names into "手动选择" (or first select group) near the top
-    if !injected_for_select.is_empty() {
-        let target_idx = groups_seq
+    // Prune any dangling group refs (e.g. skipped empty groups)
+    let mut all_valid_targets: HashSet<String> = candidates.iter().map(|c| c.name.clone()).collect();
+    for g in &groups_seq {
+        if let Some(n) = g
+            .as_mapping()
+            .and_then(|m| m.get(YamlValue::String("name".to_string())))
+            .and_then(|v| v.as_str())
+        {
+            all_valid_targets.insert(n.to_string());
+        }
+    }
+    all_valid_targets.extend(created_names.iter().cloned());
+    for bi in ["DIRECT", "REJECT", "REJECT-DROP", "PASS"] {
+        all_valid_targets.insert(bi.to_string());
+    }
+    for g in &mut created_groups {
+        if let Some(gm) = g.as_mapping_mut() {
+            if let Some(YamlValue::Sequence(plist)) = gm.get_mut(YamlValue::String("proxies".to_string())) {
+                plist.retain(|v| v.as_str().map(|s| all_valid_targets.contains(s)).unwrap_or(false));
+                if plist.is_empty() {
+                    plist.push(YamlValue::String("DIRECT".to_string()));
+                }
+            }
+        }
+    }
+
+    if groups_takeover {
+        groups_seq = created_groups;
+    } else {
+        let insert_at = groups_seq
             .iter()
             .position(|g| {
                 g.as_mapping()
@@ -804,61 +1125,200 @@ pub fn inject_custom_groups(doc: &mut YamlValue, custom_groups: &[CustomGroupCon
                     .and_then(|v| v.as_str())
                     == Some("手动选择")
             })
-            .or_else(|| {
-                groups_seq.iter().position(|g| {
-                    g.as_mapping()
-                        .and_then(|m| m.get(YamlValue::String("type".to_string())))
-                        .and_then(|v| v.as_str())
-                        == Some("select")
-                })
-            });
+            .map(|i| i + 1)
+            .unwrap_or(groups_seq.len());
+        let tail = groups_seq.split_off(insert_at);
+        groups_seq.extend(created_groups);
+        groups_seq.extend(tail);
+    }
 
-        if let Some(idx) = target_idx {
-            if let Some(sel_map) = groups_seq[idx].as_mapping_mut() {
-                let mut plist = sel_map
-                    .get(YamlValue::String("proxies".to_string()))
-                    .and_then(|v| v.as_sequence().cloned())
-                    .unwrap_or_default();
-                let mut to_add = Vec::new();
-                for name in &injected_for_select {
-                    if !plist.iter().any(|v| v.as_str() == Some(name.as_str())) {
-                        to_add.push(YamlValue::String(name.clone()));
-                    }
+    // Inject child group names into target select groups
+    for (child_name, targets) in &inject_pairs {
+        for target in targets {
+            if target == child_name {
+                continue;
+            }
+            let target_idx = groups_seq.iter().position(|g| {
+                g.as_mapping()
+                    .and_then(|m| m.get(YamlValue::String("name".to_string())))
+                    .and_then(|v| v.as_str())
+                    == Some(target.as_str())
+            });
+            let idx = target_idx.or_else(|| {
+                if target == "手动选择" {
+                    groups_seq.iter().position(|g| {
+                        g.as_mapping()
+                            .and_then(|m| m.get(YamlValue::String("type".to_string())))
+                            .and_then(|v| v.as_str())
+                            == Some("select")
+                    })
+                } else {
+                    None
                 }
-                if !to_add.is_empty() {
-                    let insert_pos = plist
-                        .iter()
-                        .position(|v| v.as_str() == Some("DIRECT"))
-                        .unwrap_or(0);
-                    let tail = plist.split_off(insert_pos);
-                    plist.extend(to_add);
-                    plist.extend(tail);
-                    sel_map.insert(
-                        YamlValue::String("proxies".to_string()),
-                        YamlValue::Sequence(plist),
-                    );
+            });
+            if let Some(i) = idx {
+                if let Some(sel_map) = groups_seq[i].as_mapping_mut() {
+                    let mut plist = sel_map
+                        .get(YamlValue::String("proxies".to_string()))
+                        .and_then(|v| v.as_sequence().cloned())
+                        .unwrap_or_default();
+                    if !plist.iter().any(|v| v.as_str() == Some(child_name.as_str())) {
+                        let insert_pos = plist
+                            .iter()
+                            .position(|v| v.as_str() == Some("DIRECT"))
+                            .unwrap_or(0);
+                        plist.insert(insert_pos, YamlValue::String(child_name.clone()));
+                        sel_map.insert(
+                            YamlValue::String("proxies".to_string()),
+                            YamlValue::Sequence(plist),
+                        );
+                    }
                 }
             }
         }
     }
 
-    // Place custom groups right after primary select group (or at end if none)
-    let insert_at = groups_seq
-        .iter()
-        .position(|g| {
-            g.as_mapping()
-                .and_then(|m| m.get(YamlValue::String("name".to_string())))
-                .and_then(|v| v.as_str())
-                == Some("手动选择")
-        })
-        .map(|i| i + 1)
-        .unwrap_or(groups_seq.len());
-    let tail = groups_seq.split_off(insert_at);
-    groups_seq.extend(created_groups);
-    groups_seq.extend(tail);
+    // Update MATCH rule target if a group requested is_default_match
+    if let Some(match_target) = default_match_override {
+        if let Some(YamlValue::Sequence(rules)) = map.get_mut(YamlValue::String("rules".to_string())) {
+            let mut replaced = false;
+            for r in rules.iter_mut() {
+                if let Some(s) = r.as_str() {
+                    if is_match_rule(s) {
+                        *r = YamlValue::String(format!("MATCH,{}", match_target));
+                        replaced = true;
+                        break;
+                    }
+                }
+            }
+            if !replaced {
+                rules.push(YamlValue::String(format!("MATCH,{}", match_target)));
+            }
+        }
+    }
 
     map.insert(
         YamlValue::String("proxy-groups".to_string()),
         YamlValue::Sequence(groups_seq),
     );
+}
+
+#[cfg(test)]
+mod group_tests {
+    use super::*;
+
+    fn sample_candidates() -> Vec<NodeCandidate> {
+        vec![
+            NodeCandidate {
+                name: "[A] SG-1".to_string(),
+                protocol: "vless".to_string(),
+                source_id: "src-a".to_string(),
+                source_name: "A".to_string(),
+            },
+            NodeCandidate {
+                name: "[A] JP-1".to_string(),
+                protocol: "anytls".to_string(),
+                source_id: "src-a".to_string(),
+                source_name: "A".to_string(),
+            },
+            NodeCandidate {
+                name: "[B] SG-2".to_string(),
+                protocol: "ss".to_string(),
+                source_id: "src-b".to_string(),
+                source_name: "B".to_string(),
+            },
+        ]
+    }
+
+    #[test]
+    fn resolves_source_protocol_nested_groups_and_order() {
+        let mut avail = HashSet::new();
+        avail.insert("🇸🇬 SG自动".to_string());
+        let g = CustomGroupConfig {
+            name: "AI出口".to_string(),
+            group_type: "fallback".to_string(),
+            source_ids: vec!["src-a".to_string()],
+            protocols: vec!["vless".to_string()],
+            include_groups: vec!["🇸🇬 SG自动".to_string(), "DIRECT".to_string()],
+            manual_nodes: vec!["[B] SG-2".to_string()],
+            member_order: vec!["[B] SG-2".to_string(), "🇸🇬 SG自动".to_string()],
+            ..Default::default()
+        };
+        let r = resolve_group_members(&g, &sample_candidates(), &avail).unwrap();
+        assert_eq!(r.dynamic_nodes, vec!["[A] SG-1"]);
+        assert_eq!(
+            r.ordered,
+            vec!["[B] SG-2", "🇸🇬 SG自动", "DIRECT", "[A] SG-1"]
+        );
+    }
+
+    #[test]
+    fn detects_group_reference_cycle() {
+        let a = CustomGroupConfig {
+            name: "A".to_string(),
+            enabled: true,
+            include_groups: vec!["B".to_string()],
+            ..Default::default()
+        };
+        let b = CustomGroupConfig {
+            name: "B".to_string(),
+            enabled: true,
+            include_groups: vec!["A".to_string()],
+            ..Default::default()
+        };
+        let msg = detect_group_cycle(&[a, b]).expect("expected cycle");
+        assert!(msg.contains("A → B → A") || msg.contains("B → A → B"));
+    }
+
+    #[test]
+    fn takeover_replaces_builtin_groups_and_sets_match_and_strategy() {
+        let mut doc: YamlValue = serde_yaml::from_str(
+            r#"
+proxies:
+  - name: "[A] SG-1"
+    type: vless
+  - name: "[A] JP-1"
+    type: anytls
+proxy-groups:
+  - name: 手动选择
+    type: select
+    proxies: [DIRECT]
+rules:
+  - MATCH,手动选择
+"#,
+        )
+        .unwrap();
+        let lb = CustomGroupConfig {
+            name: "LB".to_string(),
+            group_type: "load-balance".to_string(),
+            strategy: "consistent-hashing".to_string(),
+            hidden: true,
+            include_all: true,
+            sort_order: 1,
+            ..Default::default()
+        };
+        let main_sel = CustomGroupConfig {
+            name: "主出口".to_string(),
+            group_type: "select".to_string(),
+            include_groups: vec!["LB".to_string(), "DIRECT".to_string()],
+            is_default_match: true,
+            sort_order: 0,
+            ..Default::default()
+        };
+        inject_custom_groups_scoped(
+            &mut doc,
+            &[lb, main_sel],
+            &sample_candidates()[..2],
+            Some("default"),
+            None,
+            true,
+        );
+        let pgs = doc["proxy-groups"].as_sequence().unwrap();
+        assert_eq!(pgs.len(), 2);
+        assert_eq!(pgs[0]["name"], "主出口");
+        assert_eq!(pgs[1]["name"], "LB");
+        assert_eq!(pgs[1]["strategy"], "consistent-hashing");
+        assert_eq!(pgs[1]["hidden"], true);
+        assert_eq!(doc["rules"][0], "MATCH,主出口");
+    }
 }

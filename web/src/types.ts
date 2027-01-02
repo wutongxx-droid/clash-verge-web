@@ -1,6 +1,7 @@
 export type PageId =
   | "overview"
   | "proxies"
+  | "groups"
   | "profiles"
   | "instances"
   | "connections"
@@ -240,12 +241,44 @@ export interface CustomGroupConfig {
   interrupt_exist_connections?: boolean;
   idle_timeout?: number;
   inject_into_select: boolean;
+  include_all?: boolean;
+  source_ids?: string[];
+  protocols?: string[];
+  include_groups?: string[];
+  manual_nodes?: string[];
+  member_order?: string[];
+  strategy?: string;
+  hidden?: boolean;
+  inject_targets?: string[];
+  is_default_match?: boolean;
+  scope_instance_ids?: string[];
+  scope_profile_ids?: string[];
+  sort_order?: number;
+}
+
+export interface NodeCandidate {
+  name: string;
+  protocol: string;
+  source_id: string;
+  source_name: string;
+}
+
+export interface GroupCandidatesResponse {
+  nodes: NodeCandidate[];
+  sources: { id: string; name: string }[];
+  existing_groups: string[];
+  instances: { id: string; name: string; engine: string }[];
+  profiles: { id: string; name: string; type: string }[];
+  groups_takeover: boolean;
 }
 
 export interface CustomGroupItem {
   group: CustomGroupConfig;
   match_count: number;
   matched_nodes: string[];
+  included_groups_count?: number;
+  manual_nodes_count?: number;
+  dynamic_nodes_count?: number;
   skipped_empty: boolean;
   match_error: string | null;
 }
@@ -258,6 +291,9 @@ export interface CustomGroupPreset {
 export interface CustomGroupPreview {
   match_count: number;
   matched_nodes: string[];
+  included_groups?: string[];
+  manual_nodes?: string[];
+  dynamic_nodes?: string[];
   skipped_empty: boolean;
   total_nodes: number;
 }

@@ -6,6 +6,7 @@ import { Layout } from "./components/Layout";
 import { LoginPage } from "./components/LoginPage";
 import { OverviewPage } from "./pages/OverviewPage";
 import { ProxiesPage } from "./pages/ProxiesPage";
+import { GroupsPage } from "./pages/GroupsPage";
 import { ProfilesPage } from "./pages/ProfilesPage";
 import { InstancesPage } from "./pages/InstancesPage";
 import { ConnectionsPage } from "./pages/ConnectionsPage";
@@ -270,7 +271,13 @@ export const App: React.FC = () => {
       {page === "proxies" && (
         <ProxiesPage
           instanceId={instanceId}
-          onManageGroups={() => goTo("profiles", { tab: "groups" })}
+          onManageGroups={() => goTo("groups")}
+        />
+      )}
+      {page === "groups" && (
+        <GroupsPage
+          instanceId={instanceId}
+          onCoreChanged={() => refreshCore(instanceId)}
         />
       )}
       {page === "profiles" && (
@@ -287,6 +294,7 @@ export const App: React.FC = () => {
           onOpenRules={(profileId) =>
             goTo("rules", { tab: "editor", profileId })
           }
+          onOpenGroups={() => goTo("groups")}
         />
       )}
       {page === "instances" && (

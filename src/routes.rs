@@ -25,13 +25,14 @@ use crate::mihomo::{
 };
 use crate::profiles::{
     activate_profile, apply_instance, apply_rule_template, check_port_conflicts,
-    compose_instance_config, compose_profile_yaml, count_proxies, get_rules_detail,
-    parse_manual_node_fields, reapply_active_profile, reapply_all_running_instances,
-    reapply_running_instances_for_profile, refresh_profile, set_profile_match_group,
+    collect_profile_candidates, compose_instance_config, compose_profile_yaml, count_proxies,
+    get_rules_detail, parse_manual_node_fields, reapply_active_profile,
+    reapply_all_running_instances, reapply_running_instances_for_profile, refresh_profile,
+    set_profile_match_group,
 };
 use crate::rules_engine::{
-    builtin_custom_group_presets, builtin_rule_provider_presets, extract_proxy_names,
-    match_nodes_for_group, simulate_rules,
+    builtin_custom_group_presets, builtin_rule_provider_presets, detect_group_cycle,
+    extract_proxy_names, match_nodes_for_group, resolve_group_members, simulate_rules,
 };
 use crate::proxy_api::{proxy_http, proxy_ws};
 use crate::state::AppState;
@@ -132,16 +133,20 @@ pub fn build_router(state: AppState) -> Router {
             "/rule-providers/:id",
             put(update_rule_provider).delete(delete_rule_provider),
         )
-        // Custom proxy groups (region / keyword auto-select)
+        // Custom proxy groups (Strategy Group Center)
         .route(
             "/custom-groups",
             get(list_custom_groups).post(create_custom_group),
         )
+        .route("/custom-groups/candidates", get(get_custom_group_candidates))
         .route(
             "/custom-groups/presets",
             get(list_custom_group_presets).post(add_custom_group_preset),
         )
         .route("/custom-groups/preview", post(preview_custom_group))
+        .route("/custom-groups/reorder", post(reorder_custom_groups))
+        .route("/custom-groups/takeover", post(toggle_groups_takeover))
+        .route("/custom-groups/batch-preset", post(batch_apply_group_preset))
         .route(
             "/custom-groups/:id",
             put(update_custom_group).delete(delete_custom_group),
@@ -1421,27 +1426,101 @@ async fn active_base_proxy_names(state: &AppState) -> Vec<String> {
 }
 
 async fn list_custom_groups(State(state): State<AppState>) -> impl IntoResponse {
-    let groups = state.store.read().await.custom_groups.clone();
-    let all_nodes = active_base_proxy_names(&state).await;
+    let (mut groups, active_id, takeover) = {
+        let s = state.store.read().await;
+        (
+            s.custom_groups.clone(),
+            s.active_profile_id.clone(),
+            s.settings.groups_takeover,
+        )
+    };
+    groups.sort_by_key(|g| g.sort_order);
+    let (candidates, existing_groups) = match active_id.as_deref() {
+        Some(aid) => collect_profile_candidates(&state, aid).await,
+        None => (Vec::new(), Vec::new()),
+    };
+    let mut avail: std::collections::HashSet<String> = existing_groups.into_iter().collect();
+    for g in &groups {
+        avail.insert(g.name.trim().to_string());
+    }
+    let _ = takeover;
     let list: Vec<_> = groups
         .into_iter()
         .map(|g| {
-            let match_res = match_nodes_for_group(&g, &all_nodes);
-            let (matched_nodes, match_error) = match match_res {
-                Ok(n) => (n, None),
-                Err(e) => (Vec::new(), Some(e)),
-            };
-            let match_count = matched_nodes.len();
-            serde_json::json!({
-                "group": g,
-                "match_count": match_count,
-                "matched_nodes": matched_nodes,
-                "skipped_empty": match_count == 0,
-                "match_error": match_error,
-            })
+            let res = resolve_group_members(&g, &candidates, &avail);
+            match res {
+                Ok(r) => serde_json::json!({
+                    "group": g,
+                    "match_count": r.ordered.len(),
+                    "matched_nodes": r.ordered,
+                    "included_groups_count": r.included_groups.len(),
+                    "manual_nodes_count": r.manual_nodes.len(),
+                    "dynamic_nodes_count": r.dynamic_nodes.len(),
+                    "skipped_empty": r.ordered.is_empty(),
+                    "match_error": null,
+                }),
+                Err(e) => serde_json::json!({
+                    "group": g,
+                    "match_count": 0,
+                    "matched_nodes": [],
+                    "included_groups_count": 0,
+                    "manual_nodes_count": 0,
+                    "dynamic_nodes_count": 0,
+                    "skipped_empty": true,
+                    "match_error": e,
+                }),
+            }
         })
         .collect();
     Json(list)
+}
+
+async fn get_custom_group_candidates(State(state): State<AppState>) -> impl IntoResponse {
+    let (active_id, sources, instances, profiles, custom_group_names, takeover) = {
+        let s = state.store.read().await;
+        let srcs: Vec<_> = s
+            .profiles
+            .iter()
+            .filter(|p| !matches!(p.profile_type, crate::config::ProfileType::Collection))
+            .map(|p| serde_json::json!({ "id": p.id, "name": p.name }))
+            .collect();
+        let insts: Vec<_> = s
+            .instances
+            .iter()
+            .map(|i| serde_json::json!({ "id": i.id, "name": i.name, "engine": i.engine }))
+            .collect();
+        let profs: Vec<_> = s
+            .profiles
+            .iter()
+            .map(|p| serde_json::json!({ "id": p.id, "name": p.name, "type": p.profile_type }))
+            .collect();
+        let cgn: Vec<String> = s.custom_groups.iter().map(|g| g.name.clone()).collect();
+        (
+            s.active_profile_id.clone(),
+            srcs,
+            insts,
+            profs,
+            cgn,
+            s.settings.groups_takeover,
+        )
+    };
+    let (nodes, mut existing_groups) = match active_id.as_deref() {
+        Some(aid) => collect_profile_candidates(&state, aid).await,
+        None => (Vec::new(), Vec::new()),
+    };
+    for name in custom_group_names {
+        if !existing_groups.iter().any(|x| x == &name) {
+            existing_groups.push(name);
+        }
+    }
+    Json(serde_json::json!({
+        "nodes": nodes,
+        "sources": sources,
+        "existing_groups": existing_groups,
+        "instances": instances,
+        "profiles": profiles,
+        "groups_takeover": takeover,
+    }))
 }
 
 async fn list_custom_group_presets(State(state): State<AppState>) -> impl IntoResponse {
@@ -1472,7 +1551,7 @@ async fn add_custom_group_preset(
     Json(req): Json<AddGroupPresetReq>,
 ) -> Response {
     let presets = builtin_custom_group_presets();
-    let Some(preset) = presets.into_iter().find(|p| p.name == req.name) else {
+    let Some(mut preset) = presets.into_iter().find(|p| p.name == req.name) else {
         return err_resp(StatusCode::NOT_FOUND, "preset not found");
     };
     let created = {
@@ -1480,6 +1559,8 @@ async fn add_custom_group_preset(
         if let Some(existing) = store.custom_groups.iter().find(|g| g.name == preset.name) {
             return Json(existing.clone()).into_response();
         }
+        let next_order = store.custom_groups.iter().map(|g| g.sort_order).max().unwrap_or(-1) + 1;
+        preset.sort_order = next_order;
         store.custom_groups.push(preset.clone());
         if let Err(e) = state.paths.save_store(&store) {
             return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e);
@@ -1487,6 +1568,7 @@ async fn add_custom_group_preset(
         preset
     };
     let _ = reapply_active_profile(&state).await;
+    reapply_all_running_instances(&state).await;
     Json(created).into_response()
 }
 
@@ -1494,17 +1576,209 @@ async fn preview_custom_group(
     State(state): State<AppState>,
     Json(group): Json<CustomGroupConfig>,
 ) -> Response {
-    let all_nodes = active_base_proxy_names(&state).await;
-    match match_nodes_for_group(&group, &all_nodes) {
-        Ok(matched) => Json(serde_json::json!({
-            "match_count": matched.len(),
-            "matched_nodes": matched,
-            "skipped_empty": matched.is_empty(),
-            "total_nodes": all_nodes.len(),
+    let (active_id, custom_names) = {
+        let s = state.store.read().await;
+        (
+            s.active_profile_id.clone(),
+            s.custom_groups.iter().map(|g| g.name.clone()).collect::<Vec<_>>(),
+        )
+    };
+    let (candidates, existing_groups) = match active_id.as_deref() {
+        Some(aid) => collect_profile_candidates(&state, aid).await,
+        None => (Vec::new(), Vec::new()),
+    };
+    let mut avail: std::collections::HashSet<String> = existing_groups.into_iter().collect();
+    avail.extend(custom_names);
+    match resolve_group_members(&group, &candidates, &avail) {
+        Ok(resolved) => Json(serde_json::json!({
+            "match_count": resolved.ordered.len(),
+            "matched_nodes": resolved.ordered,
+            "included_groups": resolved.included_groups,
+            "manual_nodes": resolved.manual_nodes,
+            "dynamic_nodes": resolved.dynamic_nodes,
+            "skipped_empty": resolved.ordered.is_empty(),
+            "total_nodes": candidates.len(),
         }))
         .into_response(),
         Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
     }
+}
+
+#[derive(Deserialize)]
+struct ReorderGroupsReq {
+    ids: Vec<String>,
+}
+
+async fn reorder_custom_groups(
+    State(state): State<AppState>,
+    Json(req): Json<ReorderGroupsReq>,
+) -> Response {
+    {
+        let mut store = state.store.write().await;
+        let order_map: std::collections::HashMap<&str, i32> = req
+            .ids
+            .iter()
+            .enumerate()
+            .map(|(i, id)| (id.as_str(), i as i32))
+            .collect();
+        let mut tail = req.ids.len() as i32;
+        for g in &mut store.custom_groups {
+            if let Some(&pos) = order_map.get(g.id.as_str()) {
+                g.sort_order = pos;
+            } else {
+                g.sort_order = tail;
+                tail += 1;
+            }
+        }
+        store.custom_groups.sort_by_key(|g| g.sort_order);
+        if let Err(e) = state.paths.save_store(&store) {
+            return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e);
+        }
+    }
+    let _ = reapply_active_profile(&state).await;
+    reapply_all_running_instances(&state).await;
+    Json(serde_json::json!({ "ok": true })).into_response()
+}
+
+#[derive(Deserialize)]
+struct TakeoverReq {
+    enable: bool,
+}
+
+async fn toggle_groups_takeover(
+    State(state): State<AppState>,
+    Json(req): Json<TakeoverReq>,
+) -> Response {
+    {
+        let mut store = state.store.write().await;
+        if req.enable && !store.settings.groups_takeover {
+            // Materialize the 4 built-in groups if missing so takeover is seamless
+            let cc = store
+                .active_profile_id
+                .as_deref()
+                .and_then(|aid| store.profiles.iter().find(|p| p.id == aid))
+                .and_then(|p| p.collection.clone())
+                .unwrap_or_default();
+            let existing_custom_names: Vec<String> = store
+                .custom_groups
+                .iter()
+                .filter(|g| g.enabled)
+                .map(|g| g.name.clone())
+                .collect();
+            let base_interval = if cc.test_interval == 0 { 120 } else { cc.test_interval.max(30) };
+            let base_url = if cc.test_url.trim().is_empty() {
+                "https://www.gstatic.com/generate_204".to_string()
+            } else {
+                cc.test_url.clone()
+            };
+            let match_target = match cc.default_match_group.as_str() {
+                "自动选择" | "负载均衡" | "故障转移" | "手动选择" => cc.default_match_group.as_str(),
+                _ => "手动选择",
+            };
+            let mk_builtin = |name: &str, gtype: &str, sort: i32| {
+                let mut inc = Vec::new();
+                if name == "手动选择" {
+                    inc.push("自动选择".to_string());
+                    inc.push("负载均衡".to_string());
+                    inc.push("故障转移".to_string());
+                    for cn in &existing_custom_names {
+                        if !["手动选择", "自动选择", "负载均衡", "故障转移"].contains(&cn.as_str()) {
+                            inc.push(cn.clone());
+                        }
+                    }
+                    inc.push("DIRECT".to_string());
+                }
+                CustomGroupConfig {
+                    id: Uuid::new_v4().to_string(),
+                    name: name.to_string(),
+                    enabled: true,
+                    group_type: gtype.to_string(),
+                    include_all: true,
+                    include_groups: inc,
+                    url: base_url.clone(),
+                    interval: base_interval,
+                    tolerance: cc.test_tolerance,
+                    lazy: cc.test_lazy,
+                    timeout: cc.test_timeout,
+                    max_failed_times: cc.test_max_failed_times,
+                    expected_status: cc.test_expected_status.clone(),
+                    interrupt_exist_connections: cc.test_interrupt_exist_connections,
+                    idle_timeout: cc.test_idle_timeout,
+                    inject_into_select: false,
+                    is_default_match: name == match_target,
+                    sort_order: sort,
+                    ..Default::default()
+                }
+            };
+            let builtins = vec![
+                mk_builtin("手动选择", "select", 0),
+                mk_builtin("自动选择", "url-test", 1),
+                mk_builtin("负载均衡", "load-balance", 2),
+                mk_builtin("故障转移", "fallback", 3),
+            ];
+            let mut next_order = 4;
+            for g in &mut store.custom_groups {
+                if !["手动选择", "自动选择", "负载均衡", "故障转移"].contains(&g.name.as_str()) {
+                    g.sort_order = next_order;
+                    g.inject_into_select = false;
+                    next_order += 1;
+                }
+            }
+            for b in builtins {
+                if !store.custom_groups.iter().any(|g| g.name == b.name) {
+                    store.custom_groups.push(b);
+                }
+            }
+            store.custom_groups.sort_by_key(|g| g.sort_order);
+        }
+        store.settings.groups_takeover = req.enable;
+        if let Err(e) = state.paths.save_store(&store) {
+            return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e);
+        }
+    }
+    let _ = reapply_active_profile(&state).await;
+    reapply_all_running_instances(&state).await;
+    Json(serde_json::json!({ "ok": true, "groups_takeover": req.enable })).into_response()
+}
+
+#[derive(Deserialize)]
+struct BatchPresetReq {
+    preset: String, // sensitive | balanced | stable
+}
+
+async fn batch_apply_group_preset(
+    State(state): State<AppState>,
+    Json(req): Json<BatchPresetReq>,
+) -> Response {
+    let (interval, tolerance, timeout, max_failed, lazy, interrupt) = match req.preset.as_str() {
+        "sensitive" => (60, 20, 3000, 2, false, true),
+        "balanced" => (120, 30, 3000, 2, true, false),
+        "stable" => (300, 80, 5000, 5, true, false),
+        _ => return err_resp(StatusCode::BAD_REQUEST, "unknown preset"),
+    };
+    let updated = {
+        let mut store = state.store.write().await;
+        let mut count = 0usize;
+        for g in &mut store.custom_groups {
+            if g.group_type != "select" {
+                g.interval = interval;
+                g.tolerance = tolerance;
+                g.timeout = timeout;
+                g.max_failed_times = max_failed;
+                g.expected_status = "204".to_string();
+                g.lazy = lazy;
+                g.interrupt_exist_connections = interrupt;
+                count += 1;
+            }
+        }
+        if let Err(e) = state.paths.save_store(&store) {
+            return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e);
+        }
+        count
+    };
+    let _ = reapply_active_profile(&state).await;
+    reapply_all_running_instances(&state).await;
+    Json(serde_json::json!({ "ok": true, "updated": updated })).into_response()
 }
 
 async fn create_custom_group(
@@ -1515,17 +1789,32 @@ async fn create_custom_group(
     if group.name.is_empty() {
         return err_resp(StatusCode::BAD_REQUEST, "策略组名称不能为空");
     }
-    // Validate regex/pattern early
     if let Err(e) = match_nodes_for_group(&group, &[]) {
         return err_resp(StatusCode::BAD_REQUEST, e);
     }
     group.id = Uuid::new_v4().to_string();
+    group.expected_status = group.expected_status.trim().to_string();
+    if group.group_type != "select" {
+        group.interval = group.interval.max(30);
+    }
     {
         let mut store = state.store.write().await;
         if store.custom_groups.iter().any(|g| g.name == group.name) {
             return err_resp(StatusCode::BAD_REQUEST, "同名策略组已存在");
         }
-        store.custom_groups.push(group.clone());
+        let next_order = store.custom_groups.iter().map(|g| g.sort_order).max().unwrap_or(-1) + 1;
+        group.sort_order = next_order;
+        let mut candidate_list = store.custom_groups.clone();
+        if group.is_default_match {
+            for g in &mut candidate_list {
+                g.is_default_match = false;
+            }
+        }
+        candidate_list.push(group.clone());
+        if let Some(cycle) = detect_group_cycle(&candidate_list) {
+            return err_resp(StatusCode::BAD_REQUEST, cycle);
+        }
+        store.custom_groups = candidate_list;
         if let Err(e) = state.paths.save_store(&store) {
             return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e);
         }
@@ -1550,10 +1839,23 @@ async fn update_custom_group(
     }
     let updated = {
         let mut store = state.store.write().await;
-        let Some(g) = store.custom_groups.iter_mut().find(|g| g.id == id) else {
+        if !store.custom_groups.iter().any(|g| g.id == id) {
             return err_resp(StatusCode::NOT_FOUND, "custom group not found");
-        };
-        g.name = incoming.name.trim().to_string();
+        }
+        let mut candidate_list = store.custom_groups.clone();
+        if incoming.is_default_match {
+            for g in &mut candidate_list {
+                if g.id != id {
+                    g.is_default_match = false;
+                }
+            }
+        }
+        let new_name = incoming.name.trim().to_string();
+        if candidate_list.iter().any(|x| x.id != id && x.name == new_name) {
+            return err_resp(StatusCode::BAD_REQUEST, "同名策略组已存在");
+        }
+        let g = candidate_list.iter_mut().find(|g| g.id == id).unwrap();
+        g.name = new_name;
         g.enabled = incoming.enabled;
         g.group_type = incoming.group_type;
         g.pattern = incoming.pattern;
@@ -1569,7 +1871,23 @@ async fn update_custom_group(
         g.interrupt_exist_connections = incoming.interrupt_exist_connections;
         g.idle_timeout = incoming.idle_timeout;
         g.inject_into_select = incoming.inject_into_select;
+        g.include_all = incoming.include_all;
+        g.source_ids = incoming.source_ids;
+        g.protocols = incoming.protocols;
+        g.include_groups = incoming.include_groups;
+        g.manual_nodes = incoming.manual_nodes;
+        g.member_order = incoming.member_order;
+        g.strategy = incoming.strategy;
+        g.hidden = incoming.hidden;
+        g.inject_targets = incoming.inject_targets;
+        g.is_default_match = incoming.is_default_match;
+        g.scope_instance_ids = incoming.scope_instance_ids;
+        g.scope_profile_ids = incoming.scope_profile_ids;
         let cloned = g.clone();
+        if let Some(cycle) = detect_group_cycle(&candidate_list) {
+            return err_resp(StatusCode::BAD_REQUEST, cycle);
+        }
+        store.custom_groups = candidate_list;
         if let Err(e) = state.paths.save_store(&store) {
             return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e);
         }

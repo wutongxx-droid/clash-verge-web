@@ -4,6 +4,7 @@ const dict: Record<Lang, Record<string, string>> = {
   zh: {
     overview: "首页",
     proxies: "代理",
+    groups: "策略组",
     profiles: "配置",
     instances: "实例",
     connections: "连接",
@@ -27,6 +28,7 @@ const dict: Record<Lang, Record<string, string>> = {
   en: {
     overview: "Overview",
     proxies: "Proxies",
+    groups: "Groups",
     profiles: "Profiles",
     instances: "Instances",
     connections: "Connections",

@@ -2,6 +2,7 @@ import React, { useState } from "react";
 import {
   LayoutDashboard,
   Globe2,
+  ListFilter,
   Layers,
   Server,
   Activity,
@@ -36,6 +37,7 @@ interface LayoutProps {
 const NAV_ITEMS: { id: PageId; icon: React.ComponentType<{ className?: string }> }[] = [
   { id: "overview", icon: LayoutDashboard },
   { id: "proxies", icon: Globe2 },
+  { id: "groups", icon: ListFilter },
   { id: "profiles", icon: Layers },
   { id: "instances", icon: Server },
   { id: "connections", icon: Activity },

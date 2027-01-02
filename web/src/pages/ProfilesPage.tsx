@@ -80,15 +80,24 @@ export const ProfilesPage: React.FC<{
   onTabChange?: (tab: "profiles" | "nodes" | "groups") => void;
   onCoreChanged: () => void;
   onOpenRules?: (profileId: string) => void;
-}> = ({ initialTab, onTabChange, onCoreChanged, onOpenRules }) => {
+  onOpenGroups?: () => void;
+}> = ({ initialTab, onTabChange, onCoreChanged, onOpenRules, onOpenGroups }) => {
   const [tab, setTabState] = useState<"profiles" | "nodes" | "groups">(
     initialTab || "profiles"
   );
   const setTab = (next: "profiles" | "nodes" | "groups") => {
+    if (next === "groups" && onOpenGroups) {
+      onOpenGroups();
+      return;
+    }
     setTabState(next);
     onTabChange?.(next);
   };
   useEffect(() => {
+    if (initialTab === "groups" && onOpenGroups) {
+      onOpenGroups();
+      return;
+    }
     if (initialTab) setTabState(initialTab);
   }, [initialTab]);
   const [profiles, setProfiles] = useState<ProfileMeta[]>([]);
@@ -375,9 +384,7 @@ export const ProfilesPage: React.FC<{
             <Upload className="h-3.5 w-3.5 text-emerald-500" />
             导入 Verge
           </button>
-          {tab === "groups" ? (
-        <CustomGroupsTab onCoreChanged={onCoreChanged} onNotify={notify} />
-      ) : tab === "profiles" ? (
+          {tab === "groups" ? null : tab === "profiles" ? (
             <>
               <button
                 onClick={() => openNewProfile("remote")}

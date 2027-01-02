@@ -7,8 +7,9 @@ use crate::mihomo::{
     default_minimal_config, inject_managed_settings, reload_or_restart_instance,
 };
 use crate::rules_engine::{
-    extract_proxy_groups, inject_custom_groups, inject_rule_providers, insert_append_smart,
-    is_match_rule, normalize_rule, parse_rule_parts, AnnotatedRule,
+    detect_group_cycle, extract_proxy_candidates, extract_proxy_groups,
+    inject_custom_groups_scoped, inject_rule_providers, insert_append_smart, is_match_rule,
+    normalize_rule, parse_rule_parts, AnnotatedRule, NodeCandidate,
 };
 use crate::singbox_compiler::compile_clash_to_singbox_with_tunings;
 use crate::state::AppState;
@@ -199,11 +200,11 @@ pub fn parse_manual_node_fields(raw_yaml: &str) -> Result<(String, String, Strin
     Ok((name, protocol, server, port, val))
 }
 
-pub fn build_collection_yaml(
+pub fn build_collection_yaml_with_candidates(
     cfg: &CollectionConfig,
     source_profiles: &[(ProfileMeta, String)],
     manual_nodes: &[ManualNode],
-) -> Result<YamlValue> {
+) -> Result<(YamlValue, Vec<NodeCandidate>)> {
     let filter_re = if cfg.filter_regex.trim().is_empty() {
         None
     } else {
@@ -216,9 +217,10 @@ pub fn build_collection_yaml(
     };
 
     let mut proxies: Vec<YamlValue> = Vec::new();
+    let mut candidates: Vec<NodeCandidate> = Vec::new();
     let mut used_names: HashSet<String> = HashSet::new();
 
-    let mut push_unique = |mut node: YamlValue, prefix: Option<&str>| {
+    let mut push_unique = |mut node: YamlValue, prefix: Option<&str>, source_id: &str, source_name: &str| {
         let Some(map) = node.as_mapping_mut() else {
             return;
         };
@@ -254,11 +256,22 @@ pub fn build_collection_yaml(
                 idx += 1;
             }
         }
+        let protocol = map
+            .get(YamlValue::String("type".to_string()))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
         used_names.insert(final_name.clone());
         map.insert(
             YamlValue::String("name".to_string()),
-            YamlValue::String(final_name),
+            YamlValue::String(final_name.clone()),
         );
+        candidates.push(NodeCandidate {
+            name: final_name,
+            protocol,
+            source_id: source_id.to_string(),
+            source_name: source_name.to_string(),
+        });
         proxies.push(node);
     };
 
@@ -268,7 +281,7 @@ pub fn build_collection_yaml(
                 continue;
             }
             if let Ok((_, _, _, _, node)) = parse_manual_node_fields(&mn.raw_yaml) {
-                push_unique(node, None);
+                push_unique(node, None, "manual", "自建节点");
             }
         }
     }
@@ -288,7 +301,7 @@ pub fn build_collection_yaml(
                 None
             };
             for item in seq {
-                push_unique(item.clone(), prefix);
+                push_unique(item.clone(), prefix, &meta.id, &meta.name);
             }
         }
     }
@@ -417,10 +430,72 @@ pub fn build_collection_yaml(
         YamlValue::String("rules".to_string()),
         YamlValue::Sequence(rules),
     );
-    Ok(YamlValue::Mapping(root))
+    Ok((YamlValue::Mapping(root), candidates))
 }
 
 pub async fn compose_profile_yaml(state: &AppState, profile_id: &str) -> Result<(YamlValue, usize)> {
+    compose_profile_yaml_for_instance(state, profile_id, None).await
+}
+
+pub async fn collect_profile_candidates(
+    state: &AppState,
+    profile_id: &str,
+) -> (Vec<NodeCandidate>, Vec<String>) {
+    let (meta, manual_nodes, source_pairs) = {
+        let store = state.store.read().await;
+        let Some(meta) = store.profiles.iter().find(|p| p.id == profile_id).cloned() else {
+            return (Vec::new(), Vec::new());
+        };
+        let pairs: Vec<(ProfileMeta, String)> = match (&meta.profile_type, &meta.collection) {
+            (ProfileType::Collection, Some(cfg)) => cfg
+                .sources
+                .iter()
+                .filter_map(|sid| {
+                    store.profiles.iter().find(|p| p.id == *sid).cloned().map(|sm| {
+                        let y = state.paths.read_profile_yaml(&sm.id);
+                        (sm, y)
+                    })
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        (meta, store.manual_nodes.clone(), pairs)
+    };
+    let candidates = match meta.profile_type {
+        ProfileType::Collection => {
+            let cfg = meta.collection.clone().unwrap_or_default();
+            build_collection_yaml_with_candidates(&cfg, &source_pairs, &manual_nodes)
+                .map(|(_, c)| c)
+                .unwrap_or_default()
+        }
+        _ => {
+            let raw = state.paths.read_profile_yaml(&meta.id);
+            serde_yaml::from_str::<YamlValue>(&raw)
+                .map(|doc| {
+                    extract_proxy_candidates(&doc)
+                        .into_iter()
+                        .map(|mut c| {
+                            c.source_id = meta.id.clone();
+                            c.source_name = meta.name.clone();
+                            c
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        }
+    };
+    let groups = compose_profile_yaml(state, profile_id)
+        .await
+        .map(|(doc, _)| extract_proxy_groups(&doc))
+        .unwrap_or_default();
+    (candidates, groups)
+}
+
+pub async fn compose_profile_yaml_for_instance(
+    state: &AppState,
+    profile_id: &str,
+    instance_id: Option<&str>,
+) -> Result<(YamlValue, usize)> {
     let (meta, settings, global_enh, manual_nodes, source_pairs) = {
         let store = state.store.read().await;
         let meta = store
@@ -456,18 +531,24 @@ pub async fn compose_profile_yaml(state: &AppState, profile_id: &str) -> Result<
         )
     };
 
-    let base_doc = match meta.profile_type {
+    let (base_doc, candidates) = match meta.profile_type {
         ProfileType::Collection => {
             let cfg = meta.collection.clone().unwrap_or_default();
-            build_collection_yaml(&cfg, &source_pairs, &manual_nodes)?
+            build_collection_yaml_with_candidates(&cfg, &source_pairs, &manual_nodes)?
         }
         _ => {
             let raw = state.paths.read_profile_yaml(&meta.id);
-            if raw.trim().is_empty() {
+            let doc = if raw.trim().is_empty() {
                 default_minimal_config()
             } else {
                 serde_yaml::from_str(&raw).context("failed to parse base profile YAML")?
+            };
+            let mut cands = extract_proxy_candidates(&doc);
+            for c in &mut cands {
+                c.source_id = meta.id.clone();
+                c.source_name = meta.name.clone();
             }
+            (doc, cands)
         }
     };
 
@@ -484,13 +565,24 @@ pub async fn compose_profile_yaml(state: &AppState, profile_id: &str) -> Result<
         &per_profile_enh,
     )?;
 
-    let final_doc = inject_managed_settings(enhanced, &settings);
-    let mut final_doc = final_doc;
-    let (rp_list, cg_list) = {
+    let mut final_doc = inject_managed_settings(enhanced, &settings);
+    let (rp_list, cg_list, takeover) = {
         let store = state.store.read().await;
-        (store.rule_providers.clone(), store.custom_groups.clone())
+        (
+            store.rule_providers.clone(),
+            store.custom_groups.clone(),
+            store.settings.groups_takeover,
+        )
     };
-    inject_custom_groups(&mut final_doc, &cg_list);
+    let effective_takeover = takeover && !cg_list.is_empty() && detect_group_cycle(&cg_list).is_none();
+    inject_custom_groups_scoped(
+        &mut final_doc,
+        &cg_list,
+        &candidates,
+        instance_id,
+        Some(profile_id),
+        effective_takeover,
+    );
     inject_rule_providers(&mut final_doc, &rp_list);
     Ok((final_doc, node_count))
 }
@@ -1078,7 +1170,7 @@ pub async fn compose_instance_config(
     };
 
     let (mut doc, node_count) = match inst.active_profile_id.as_deref() {
-        Some(pid) if !pid.is_empty() => match compose_profile_yaml(state, pid).await {
+        Some(pid) if !pid.is_empty() => match compose_profile_yaml_for_instance(state, pid, Some(instance_id)).await {
             Ok(pair) => pair,
             Err(e) => {
                 tracing::warn!(
